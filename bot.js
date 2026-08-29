@@ -2,102 +2,87 @@
 
 require("dotenv").config();
 
-const { Telegraf, Markup, session } = require("telegraf");
+const { Telegraf, Markup } = require("telegraf");
 const Database = require("better-sqlite3");
 
-// ======================================================
-// CONFIG
-// ======================================================
+// ================================================================
+// 1. CONFIG
+// ================================================================
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
 
 const ADMIN_IDS = (process.env.ADMIN_IDS || "867717817")
     .split(",")
-    .map((id) => id.trim())
+    .map((x) => x.trim())
     .filter(Boolean)
     .map(Number);
 
 if (!BOT_TOKEN) {
-    console.error("❌ BOT_TOKEN .env faylda topilmadi!");
+    console.error("❌ BOT_TOKEN .env faylda mavjud emas.");
     process.exit(1);
 }
 
 const bot = new Telegraf(BOT_TOKEN);
-
-bot.use(session());
-
-// ======================================================
-// DATABASE
-// ======================================================
 
 const db = new Database("afarid.db");
 
 db.pragma("journal_mode = WAL");
 db.pragma("foreign_keys = ON");
 
+// ================================================================
+// 2. DATABASE
+// ================================================================
+
 db.exec(`
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     telegram_id INTEGER UNIQUE NOT NULL,
+    username TEXT DEFAULT '',
     first_name TEXT DEFAULT '',
     last_name TEXT DEFAULT '',
-    username TEXT DEFAULT '',
     phone TEXT DEFAULT '',
     is_blocked INTEGER DEFAULT 0,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE IF NOT EXISTS categories (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    emoji TEXT DEFAULT '📦',
-    is_active INTEGER DEFAULT 1,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS products (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    category_id INTEGER NOT NULL,
+    category TEXT NOT NULL,
     name TEXT NOT NULL,
     model TEXT DEFAULT '',
     price TEXT DEFAULT '',
     age TEXT DEFAULT '',
     sizes TEXT DEFAULT '',
-    photo_file_id TEXT DEFAULT '',
+    photo_id TEXT DEFAULT '',
     description TEXT DEFAULT '',
     is_active INTEGER DEFAULT 1,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY(category_id) REFERENCES categories(id)
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS orders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    product_id INTEGER NOT NULL,
-    manager_name TEXT DEFAULT '',
-    phone TEXT DEFAULT '',
-    quantity INTEGER DEFAULT 0,
-    sizes TEXT DEFAULT '',
-    region TEXT DEFAULT '',
+    telegram_id INTEGER NOT NULL,
+    product_id INTEGER,
+    store_name TEXT DEFAULT '',
+    manager_name TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    quantity INTEGER NOT NULL,
+    sizes TEXT NOT NULL,
+    region TEXT NOT NULL,
     comment TEXT DEFAULT '',
-    status TEXT DEFAULT 'new',
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY(user_id) REFERENCES users(id),
-    FOREIGN KEY(product_id) REFERENCES products(id)
+    status TEXT DEFAULT 'NEW',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS complaints (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    message TEXT DEFAULT '',
-    phone TEXT DEFAULT '',
+    telegram_id INTEGER NOT NULL,
+    username TEXT DEFAULT '',
     store_name TEXT DEFAULT '',
-    status TEXT DEFAULT 'new',
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY(user_id) REFERENCES users(id)
+    phone TEXT NOT NULL,
+    message TEXT NOT NULL,
+    status TEXT DEFAULT 'NEW',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -106,316 +91,268 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 `);
 
-// ======================================================
-// DEFAULT CATEGORIES
-// ======================================================
+// ================================================================
+// 3. CONSTANTS
+// ================================================================
 
-const defaultCategories = [
-    ["Maktab pidjaklari", "🎓"],
-    ["Shimlar", "👖"],
-    ["Kostyum-shimlar", "👔"],
-    ["Klassik kostyumlar", "🤵"],
-    ["Detskiy kostyumlar", "🧒"]
+const CATEGORIES = [
+    "🎓 Maktab pidjaklari",
+    "👖 Shimlar",
+    "👔 Kostyum-shimlar",
+    "🤵 Klassik kostyumlar",
+    "🧒 Detskiy kostyumlar"
 ];
 
-const categoryCount = db
-    .prepare("SELECT COUNT(*) AS count FROM categories")
-    .get().count;
+const MAIN_MENU = [
+    ["💎 Bizda Nimalar Bor", "📰 Kunlik Yangiliklar"],
+    ["🏢 Fabrika Haqida", "📦 Mening Zakazlarim"],
+    ["📞 Biz bilan Bog‘lanish", "🌐 Rasmiy Tarmoqlar"],
+    ["🏬 Toshkent Do‘koni", "🏭 Namangan Fabrika"],
+    ["📝 Shikoyat qoldirish"]
+];
 
-if (categoryCount === 0) {
-    const insertCategory = db.prepare(
-        "INSERT INTO categories (name, emoji) VALUES (?, ?)"
-    );
+const ADMIN_MENU = [
+    ["👥 Foydalanuvchilar", "🚫 Bloklanganlar"],
+    ["📦 Zakazlar", "📝 Shikoyatlar"],
+    ["➕ Yangi Tovar Qo‘shish", "🛍 Tovarlarni Boshqarish"],
+    ["📂 Kategoriyalar", "📊 Statistika"],
+    ["📣 Barchaga Xabar Yuborish"],
+    ["🏠 Asosiy Menyu"]
+];
 
-    const transaction = db.transaction(() => {
-        for (const category of defaultCategories) {
-            insertCategory.run(category[0], category[1]);
-        }
-    });
+// ================================================================
+// 4. SESSION
+// ================================================================
 
-    transaction();
+const sessions = new Map();
+
+function setSession(userId, state, data = {}) {
+    sessions.set(Number(userId), { state, data });
 }
 
-// ======================================================
-// HELPERS
-// ======================================================
+function getSession(userId) {
+    return sessions.get(Number(userId));
+}
+
+function clearSession(userId) {
+    sessions.delete(Number(userId));
+}
+
+// ================================================================
+// 5. HELPERS
+// ================================================================
 
 function isAdmin(userId) {
     return ADMIN_IDS.includes(Number(userId));
 }
 
-function getUser(telegramId) {
-    return db
-        .prepare("SELECT * FROM users WHERE telegram_id = ?")
-        .get(Number(telegramId));
+function escapeHtml(value = "") {
+    return String(value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+}
+
+function normalizePhone(phone) {
+    return String(phone || "")
+        .replace(/[\s\-()]/g, "")
+        .trim();
+}
+
+function isValidPhone(phone) {
+    return /^\+?\d{9,15}$/.test(normalizePhone(phone));
+}
+
+function isValidQuantity(value) {
+    const n = Number(value);
+    return Number.isInteger(n) && n > 0;
+}
+
+function getUser(userId) {
+    return db.prepare("SELECT * FROM users WHERE telegram_id = ?").get(Number(userId));
 }
 
 function ensureUser(ctx) {
-    if (!ctx.from) return null;
+    const u = ctx.from;
 
-    const telegramId = Number(ctx.from.id);
-    const existing = getUser(telegramId);
+    db.prepare(`
+        INSERT INTO users (telegram_id, username, first_name, last_name)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(telegram_id)
+        DO UPDATE SET
+            username = excluded.username,
+            first_name = excluded.first_name,
+            last_name = excluded.last_name
+    `).run(u.id, u.username || "", u.first_name || "", u.last_name || "");
 
-    if (!existing) {
-        db.prepare(`
-            INSERT INTO users
-            (telegram_id, first_name, last_name, username)
-            VALUES (?, ?, ?, ?)
-        `).run(
-            telegramId,
-            ctx.from.first_name || "",
-            ctx.from.last_name || "",
-            ctx.from.username || ""
-        );
-    } else {
-        db.prepare(`
-            UPDATE users
-            SET first_name = ?,
-                last_name = ?,
-                username = ?,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE telegram_id = ?
-        `).run(
-            ctx.from.first_name || "",
-            ctx.from.last_name || "",
-            ctx.from.username || "",
-            telegramId
-        );
-    }
-
-    return getUser(telegramId);
+    return getUser(u.id);
 }
 
-function isBlocked(ctx) {
-    if (!ctx.from) return false;
-
-    if (isAdmin(ctx.from.id)) {
-        return false;
-    }
-
-    const user = getUser(ctx.from.id);
-
-    return Boolean(user && user.is_blocked);
+function formatStatus(status) {
+    const statuses = {
+        NEW: "🆕 Yangi",
+        IN_PROGRESS: "🔄 Ko‘rib chiqilmoqda",
+        CONFIRMED: "✅ Tasdiqlangan",
+        CANCELLED: "❌ Bekor qilingan",
+        RESOLVED: "✅ Hal qilindi"
+    };
+    return statuses[status] || status;
 }
 
-function blockedMessage() {
-    return `🚫 SIZ BLOKLANGANSIZ
+function mainKeyboard() {
+    return Markup.keyboard(MAIN_MENU).resize();
+}
+
+function adminKeyboard() {
+    return Markup.keyboard(ADMIN_MENU).resize();
+}
+
+function backKeyboard() {
+    return Markup.keyboard([["🔙 Orqaga"]]).resize();
+}
+
+function cancelKeyboard() {
+    return Markup.keyboard([["❌ Bekor qilish"]]).resize();
+}
+
+function backCancelKeyboard() {
+    return Markup.keyboard([["🔙 Orqaga", "❌ Bekor qilish"]]).resize();
+}
+
+function phoneKeyboard() {
+    return Markup.keyboard([
+        [Markup.button.contactRequest("📱 Telefon raqamimni yuborish")]
+    ]).resize();
+}
+
+function userBackOrCancelKeyboard() {
+    return Markup.keyboard([
+        ["🔙 Orqaga"],
+        ["❌ Bekor qilish"]
+    ]).resize();
+}
+
+function adminBackKeyboard() {
+    return Markup.keyboard([["🔙 Orqaga"]]).resize();
+}
+
+function sendToAdmins(text, extra = {}) {
+    return Promise.all(
+        ADMIN_IDS.map(async (adminId) => {
+            try {
+                await bot.telegram.sendMessage(adminId, text, { parse_mode: "HTML", ...extra });
+            } catch (error) {
+                console.error(`Admin ${adminId} ga xabar yuborilmadi:`, error.message);
+            }
+        })
+    );
+}
+
+// ================================================================
+// 6. USER MAIN MENU
+// ================================================================
+
+async function showMainMenu(ctx) {
+    clearSession(ctx.from.id);
+
+    await ctx.reply(
+        `<b>🏠 A-FARID STYLE TURKEY</b>
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+✨ <b>Assalomu alaykum!</b>
+
+Siz <b>A-FARID STYLE TURKEY</b> rasmiy Telegram botidasiz.
+
+🏛 AFARID | 1998-yildan beri
+
+👦 1–16 yosh
+👔 Premium bolalar kiyimlari
+📦 Faqat optom savdo
+🌍 Butun dunyo bo‘ylab yetkazib berish
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+👇 Kerakli bo‘limni tanlang:`,
+        { parse_mode: "HTML", ...mainKeyboard() }
+    );
+}
+
+// ================================================================
+// 7. ADMIN PANEL
+// ================================================================
+
+async function showAdminPanel(ctx) {
+    if (!isAdmin(ctx.from.id)) {
+        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
+    }
+
+    clearSession(ctx.from.id);
+
+    await ctx.reply(
+        `<b>⚙️ A-FARID ADMIN PANEL</b>
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+Kerakli bo‘limni tanlang:`,
+        { parse_mode: "HTML", ...adminKeyboard() }
+    );
+}
+
+// ================================================================
+// 8. GLOBAL MIDDLEWARE
+// ================================================================
+
+bot.use(async (ctx, next) => {
+    if (!ctx.from) {
+        return next();
+    }
+
+    const user = ensureUser(ctx);
+
+    if (!isAdmin(ctx.from.id)) {
+        if (user && user.is_blocked === 1) {
+            clearSession(ctx.from.id);
+            return ctx.reply(
+                `<b>🚫 SIZ BLOKLANGANSIZ</b>
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
 Botdan foydalanish imkoniyati cheklangan.
 
-Administrator bilan bog‘laning.`;
-}
-
-function clearState(ctx) {
-    if (!ctx.session) {
-        ctx.session = {};
+Administrator bilan bog‘laning.`,
+                { parse_mode: "HTML" }
+            );
+        }
     }
 
-    ctx.session.state = null;
-    ctx.session.data = {};
-}
+    return next();
+});
 
-function setState(ctx, state, data = {}) {
-    if (!ctx.session) {
-        ctx.session = {};
-    }
-
-    ctx.session.state = state;
-    ctx.session.data = data;
-}
-
-function getState(ctx) {
-    if (!ctx.session) {
-        ctx.session = {};
-    }
-
-    return ctx.session.state || null;
-}
-
-function getStateData(ctx) {
-    if (!ctx.session) {
-        ctx.session = {};
-    }
-
-    if (!ctx.session.data) {
-        ctx.session.data = {};
-    }
-
-    return ctx.session.data;
-}
-
-async function safeAnswer(ctx) {
-    try {
-        await ctx.answerCbQuery();
-    } catch (_) {}
-}
-
-async function safeEdit(ctx, text, extra = {}) {
-    try {
-        return await ctx.editMessageText(text, extra);
-    } catch (_) {
-        try {
-            return await ctx.reply(text, extra);
-        } catch (_) {}
-    }
-}
-
-function userMainKeyboard() {
-    return Markup.keyboard([
-        ["💎 Bizda Nimalar Bor", "📰 Kunlik Yangiliklar"],
-        ["🏢 Fabrika Haqida", "📦 Mening Zakazlarim"],
-        ["📞 Biz bilan Bog‘lanish", "🌐 Rasmiy Tarmoqlar"],
-        ["🏬 Toshkent Do‘koni", "🏭 Namangan Fabrika"],
-        ["📝 Shikoyat qoldirish"]
-    ]).resize();
-}
-
-function adminKeyboard() {
-    return Markup.keyboard([
-        ["👥 Foydalanuvchilar", "🚫 Bloklanganlar"],
-        ["📦 Zakazlar", "📝 Shikoyatlar"],
-        ["➕ Yangi Tovar Qo‘shish", "🛍 Tovarlarni Boshqarish"],
-        ["📂 Kategoriyalar", "📊 Statistika"],
-        ["📣 Barchaga Xabar Yuborish"],
-        ["🏠 Asosiy Menyu"]
-    ]).resize();
-}
-
-function backKeyboard() {
-    return Markup.keyboard([
-        ["🔙 Orqaga", "❌ Bekor qilish"]
-    ]).resize();
-}
-
-function adminBackKeyboard() {
-    return Markup.keyboard([
-        ["🔙 Orqaga", "❌ Bekor qilish"]
-    ]).resize();
-}
-
-async function replyBlocked(ctx) {
-    return ctx.reply(blockedMessage());
-}
-
-function formatProduct(product) {
-    return `✨ A-FARID STYLE TURKEY
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-👔 Mahsulot: ${product.name}
-🏷 Model: ${product.model || "—"}
-👦 Yosh: ${product.age || "—"}
-📏 Razmer: ${product.sizes || "—"}
-💰 Optom narxi: ${product.price || "—"}
-
-📝 Tavsif:
-${product.description || "—"}
-
-━━━━━━━━━━━━━━━━━━━━━━`;
-}
-
-function formatOrder(order) {
-    return `📦 ZAKAZ #${order.id}
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-👤 Mas’ul shaxs: ${order.manager_name}
-📞 Telefon: ${order.phone}
-
-👔 Mahsulot: ${order.product_name}
-🏷 Model: ${order.model || "—"}
-
-📦 Miqdor: ${order.quantity} dona
-📏 Razmer: ${order.sizes || "—"}
-📍 Hudud: ${order.region || "—"}
-
-📝 Izoh:
-${order.comment || "Yo‘q"}
-
-📊 Status: ${statusText(order.status)}
-🕐 Sana: ${order.created_at}
-
-━━━━━━━━━━━━━━━━━━━━━━`;
-}
-
-function statusText(status) {
-    const map = {
-        new: "🆕 Yangi",
-        processing: "🔄 Ko‘rib chiqilmoqda",
-        confirmed: "✅ Tasdiqlangan",
-        cancelled: "❌ Bekor qilingan"
-    };
-
-    return map[status] || status;
-}
-
-function getCategory(categoryId) {
-    return db
-        .prepare("SELECT * FROM categories WHERE id = ?")
-        .get(categoryId);
-}
-
-function getProduct(productId) {
-    return db.prepare(`
-        SELECT
-            p.*,
-            c.name AS category_name,
-            c.emoji AS category_emoji
-        FROM products p
-        JOIN categories c ON c.id = p.category_id
-        WHERE p.id = ?
-    `).get(productId);
-}
-
-function productButtons(productId) {
-    return Markup.inlineKeyboard([
-        [
-            Markup.button.callback(
-                "🛒 OPTOM ZAKAZ BERISH",
-                `order_product_${productId}`
-            )
-        ],
-        [
-            Markup.button.callback(
-                "🔙 Kategoriyaga qaytish",
-                `user_product_back`
-            )
-        ]
-    ]);
-}
-
-// ======================================================
-// ADMIN SECURITY
-// ======================================================
-
-function adminOnly(ctx) {
-    return isAdmin(ctx.from?.id);
-}
-
-// ======================================================
-// GLOBAL START
-// ======================================================
+// ================================================================
+// 9. START
+// ================================================================
 
 bot.start(async (ctx) => {
+    const userBefore = getUser(ctx.from.id);
     ensureUser(ctx);
+    clearSession(ctx.from.id);
 
-    clearState(ctx);
-
-    const user = getUser(ctx.from.id);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
+    if (isAdmin(ctx.from.id)) {
+        return showAdminPanel(ctx);
     }
 
-    if (!user.phone) {
-        return ctx.reply(
-            `✨ A-FARID STYLE TURKEY
+    if (userBefore && userBefore.phone) {
+        return showMainMenu(ctx);
+    }
+
+    await ctx.reply(
+        `<b>✨ A-FARID STYLE TURKEY</b>
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
-🏛 AFARID | 1998-yildan beri
+🏛 <b>AFARID | 1998-yildan beri</b>
 
 Premium sifat.
 Mukammal uslub.
@@ -427,2821 +364,1635 @@ premium klassik kiyimlar.
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
-📞 Botdan foydalanish uchun
-telefon raqamingizni yuboring.`,
-            Markup.keyboard([
-                [
-                    Markup.button.contactRequest(
-                        "📱 Telefon raqamimni yuborish"
-                    )
-                ]
-            ]).resize()
+👔 Klassik kostyumlar
+👖 Shimlar
+🧥 Pidjaklar
+🎓 Maktab pidjaklari
+👔 Kostyum-shimlar
+🧒 Detskiy kostyumlar
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+🌍 O‘zbekistondan butun dunyoga
+✈️ Yetkazib berish butun dunyo bo‘ylab
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+📞 <b>Botdan foydalanish uchun
+telefon raqamingizni yuboring.</b>`,
+        { parse_mode: "HTML", ...phoneKeyboard() }
+    );
+
+    if (!userBefore) {
+        await sendToAdmins(
+            `<b>👤 YANGI FOYDALANUVCHI</b>
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+👤 <b>Ism:</b> ${escapeHtml(ctx.from.first_name || "Noma'lum")}
+🔗 <b>Username:</b> @${escapeHtml(ctx.from.username || "yo‘q")}
+🆔 <b>Telegram ID:</b> ${ctx.from.id}
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+📱 Telefon raqami hali olinmagan.`
         );
     }
-
-    return ctx.reply(
-        `🏠 ASOSIY MENYU
-
-✨ A-FARID STYLE TURKEY
-
-Premium sifat.
-Mukammal uslub.
-
-Kerakli bo‘limni tanlang 👇`,
-        userMainKeyboard()
-    );
 });
 
-// ======================================================
-// CONTACT
-// ======================================================
+// ================================================================
+// 10. CONTACT
+// ================================================================
 
 bot.on("contact", async (ctx) => {
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
     const contact = ctx.message.contact;
 
-    if (Number(contact.user_id) !== Number(ctx.from.id)) {
-        return ctx.reply(
-            "⚠️ Iltimos, o‘zingizning telefon raqamingizni yuboring."
-        );
+    if (!contact || !contact.phone_number) {
+        return;
     }
+
+    if (contact.user_id && Number(contact.user_id) !== Number(ctx.from.id)) {
+        return ctx.reply("❌ Iltimos, o‘zingizning telefon raqamingizni yuboring.");
+    }
+
+    const phone = normalizePhone(contact.phone_number);
+
+    if (!isValidPhone(phone)) {
+        return ctx.reply("❌ Telefon raqami noto‘g‘ri.\n\nIltimos, qaytadan yuboring.", phoneKeyboard());
+    }
+
+    ensureUser(ctx);
 
     db.prepare(`
         UPDATE users
-        SET phone = ?, updated_at = CURRENT_TIMESTAMP
+        SET phone = ?
         WHERE telegram_id = ?
-    `).run(
-        contact.phone_number,
-        ctx.from.id
-    );
+    `).run(phone, ctx.from.id);
 
-    clearState(ctx);
+    const state = getSession(ctx.from.id);
 
-    await ctx.reply(
-        `✅ Telefon raqamingiz muvaffaqiyatli saqlandi.
-
-Endi A-FARID STYLE TURKEY botidan
-to‘liq foydalanishingiz mumkin.`,
-        userMainKeyboard()
-    );
-});
-
-// ======================================================
-// ADMIN COMMAND
-// ======================================================
-
-bot.command("admin", async (ctx) => {
-    ensureUser(ctx);
-    clearState(ctx);
-
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
+    if (state && state.state === "USER_ORDER_PHONE") {
+        state.data.phone = phone;
+        setSession(ctx.from.id, "USER_ORDER_QUANTITY", state.data);
+        return ctx.reply(`<b>📦 MIQDOR</b>\n\nNecha dona zakaz qilmoqchisiz?`, { parse_mode: "HTML", ...backKeyboard() });
     }
 
-    return ctx.reply(
-        `⚙️ A-FARID ADMIN PANEL
+    if (state && state.state === "USER_COMPLAINT_PHONE") {
+        state.data.phone = phone;
+        setSession(ctx.from.id, "USER_COMPLAINT_STORE", state.data);
+        return ctx.reply(`<b>🏪 DO‘KON NOMI</b>\n\nDo‘kon nomini kiriting:`, { parse_mode: "HTML", ...backKeyboard() });
+    }
+
+    clearSession(ctx.from.id);
+
+    await ctx.reply(
+        `<b>✅ Telefon raqamingiz tasdiqlandi!</b>\n\n✨ A-FARID STYLE TURKEY botiga xush kelibsiz!`,
+        { parse_mode: "HTML", ...mainKeyboard() }
+    );
+
+    await sendToAdmins(
+        `<b>📱 TELEFON RAQAMI OLINDI</b>
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
-Kerakli bo‘limni tanlang:`,
-        adminKeyboard()
+👤 <b>Ism:</b> ${escapeHtml(ctx.from.first_name || "Noma'lum")}
+🔗 <b>Username:</b> @${escapeHtml(ctx.from.username || "yo‘q")}
+🆔 <b>Telegram ID:</b> ${ctx.from.id}
+📞 <b>Telefon:</b> ${escapeHtml(phone)}`
     );
 });
 
-// ======================================================
-// ADMIN MENU
-// ======================================================
+// ================================================================
+// 11. USER CATEGORY KEYBOARD
+// ================================================================
 
-bot.hears("🏠 Asosiy Menyu", async (ctx) => {
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
+function userCategoryKeyboard() {
+    return Markup.inlineKeyboard([
+        [Markup.button.callback("🎓 Maktab pidjaklari", "user_cat_0"), Markup.button.callback("👖 Shimlar", "user_cat_1")],
+        [Markup.button.callback("👔 Kostyum-shimlar", "user_cat_2"), Markup.button.callback("🤵 Klassik kostyumlar", "user_cat_3")],
+        [Markup.button.callback("🧒 Detskiy kostyumlar", "user_cat_4")]
+    ]);
+}
 
-    clearState(ctx);
+// ================================================================
+// 12. ADMIN CATEGORY KEYBOARD
+// ================================================================
 
-    return ctx.reply(
-        `🏠 ASOSIY MENYU
+function adminCategoryKeyboard() {
+    return Markup.inlineKeyboard([
+        [Markup.button.callback("🎓 Maktab pidjaklari", "admin_cat_0")],
+        [Markup.button.callback("👖 Shimlar", "admin_cat_1")],
+        [Markup.button.callback("👔 Kostyum-shimlar", "admin_cat_2")],
+        [Markup.button.callback("🤵 Klassik kostyumlar", "admin_cat_3")],
+        [Markup.button.callback("🧒 Detskiy kostyumlar", "admin_cat_4")]
+    ]);
+}
 
-✨ A-FARID STYLE TURKEY`,
-        userMainKeyboard()
-    );
-});
-
-// ======================================================
-// BACK / CANCEL
-// IMPORTANT: admin va user yo‘nalishi state orqali aniqlanadi
-// ======================================================
-
-bot.hears("❌ Bekor qilish", async (ctx) => {
-    ensureUser(ctx);
-
-    const state = getState(ctx);
-    clearState(ctx);
-
-    if (adminOnly(ctx) && state && state.startsWith("ADMIN_")) {
-        return ctx.reply(
-            `⚙️ A-FARID ADMIN PANEL
-
-Kerakli bo‘limni tanlang:`,
-            adminKeyboard()
-        );
-    }
-
-    if (adminOnly(ctx) && state && state.startsWith("USER_")) {
-        return ctx.reply(
-            `⚙️ A-FARID ADMIN PANEL
-
-Kerakli bo‘limni tanlang:`,
-            adminKeyboard()
-        );
-    }
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    return ctx.reply(
-        `🏠 ASOSIY MENYU`,
-        userMainKeyboard()
-    );
-});
+// ================================================================
+// 13. USER BACK (MUHIM: Oddiy user hech qachon admin panelga tushmaydi!)
+// ================================================================
 
 bot.hears("🔙 Orqaga", async (ctx) => {
-    ensureUser(ctx);
+    const userId = ctx.from.id;
+    const state = getSession(userId);
 
-    const state = getState(ctx);
-
-    // ADMIN bo‘limi
-    if (adminOnly(ctx) && state && state.startsWith("ADMIN_")) {
-        clearState(ctx);
-
-        return ctx.reply(
-            `⚙️ A-FARID ADMIN PANEL
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-Kerakli bo‘limni tanlang:`,
-            adminKeyboard()
-        );
+    if (isAdmin(userId)) {
+        clearSession(userId);
+        return showAdminPanel(ctx);
     }
 
-    // ADMIN user bo‘limlarini ko‘rayotgan bo‘lsa ham
-    // orqaga admin panelga qaytadi
-    if (adminOnly(ctx) && state && state.startsWith("USER_")) {
-        clearState(ctx);
-
-        return ctx.reply(
-            `⚙️ A-FARID ADMIN PANEL
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-Kerakli bo‘limni tanlang:`,
-            adminKeyboard()
-        );
-    }
-
-    // Oddiy USER
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    clearState(ctx);
-
-    return ctx.reply(
-        `🏠 ASOSIY MENYU`,
-        userMainKeyboard()
-    );
+    clearSession(userId);
+    return showMainMenu(ctx);
 });
 
-// ======================================================
-// USER MENU — CATALOG
-// ======================================================
+// ================================================================
+// 14. USER CANCEL
+// ================================================================
 
-bot.hears("💎 Bizda Nimalar Bor", async (ctx) => {
-    ensureUser(ctx);
+bot.hears("❌ Bekor qilish", async (ctx) => {
+    const userId = ctx.from.id;
+    clearSession(userId);
 
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
+    if (isAdmin(userId)) {
+        return showAdminPanel(ctx);
     }
 
-    clearState(ctx);
-
-    const categories = db.prepare(`
-        SELECT *
-        FROM categories
-        WHERE is_active = 1
-        ORDER BY id ASC
-    `).all();
-
-    const buttons = categories.map((category) => [
-        Markup.button.callback(
-            `${category.emoji} ${category.name}`,
-            `user_cat_${category.id}`
-        )
-    ]);
-
-    buttons.push([
-        Markup.button.callback("🔙 Orqaga", "user_catalog_back")
-    ]);
-
-    setState(ctx, "USER_CATALOG");
-
-    return ctx.reply(
-        `💎 BIZDA NIMALAR BOR
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-Kategoriyani tanlang:`,
-        Markup.inlineKeyboard(buttons)
-    );
+    return showMainMenu(ctx);
 });
 
-// ======================================================
-// USER CATEGORY
-// ======================================================
-
-bot.action(/^user_cat_(\d+)$/, async (ctx) => {
-    await safeAnswer(ctx);
-
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    const categoryId = Number(ctx.match[1]);
-
-    const category = getCategory(categoryId);
-
-    if (!category || !category.is_active) {
-        return safeEdit(ctx, "❌ Kategoriya topilmadi.");
-    }
-
-    const products = db.prepare(`
-        SELECT *
-        FROM products
-        WHERE category_id = ?
-        AND is_active = 1
-        ORDER BY id DESC
-    `).all(categoryId);
-
-    setState(ctx, "USER_CATEGORY", {
-        categoryId
-    });
-
-    if (products.length === 0) {
-        return safeEdit(
-            ctx,
-            `📭 ${category.emoji} ${category.name}
-
-Ushbu kategoriyada hozircha mahsulot mavjud emas.`,
-            Markup.inlineKeyboard([
-                [
-                    Markup.button.callback(
-                        "🔙 Kategoriyalar",
-                        "user_catalog_back"
-                    )
-                ]
-            ])
-        );
-    }
-
-    const buttons = products.map((product) => [
-        Markup.button.callback(
-            `${product.name} | ${product.model || "Model yo‘q"}`,
-            `user_product_${product.id}`
-        )
-    ]);
-
-    buttons.push([
-        Markup.button.callback(
-            "🔙 Kategoriyalar",
-            "user_catalog_back"
-        )
-    ]);
-
-    return safeEdit(
-        ctx,
-        `${category.emoji} ${category.name}
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-Mahsulotni tanlang:`,
-        Markup.inlineKeyboard(buttons)
-    );
-});
-
-// ======================================================
-// USER PRODUCT
-// ======================================================
-
-bot.action(/^user_product_(\d+)$/, async (ctx) => {
-    await safeAnswer(ctx);
-
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    const productId = Number(ctx.match[1]);
-
-    const product = getProduct(productId);
-
-    if (!product || !product.is_active) {
-        return safeEdit(ctx, "❌ Mahsulot topilmadi yoki faol emas.");
-    }
-
-    setState(ctx, "USER_PRODUCT", {
-        productId,
-        categoryId: product.category_id
-    });
-
-    const text = formatProduct(product);
-
-    if (product.photo_file_id) {
-        try {
-            await ctx.replyWithPhoto(
-                product.photo_file_id,
-                {
-                    caption: text,
-                    ...productButtons(product.id)
-                }
-            );
-
-            try {
-                await ctx.deleteMessage();
-            } catch (_) {}
-
-            return;
-        } catch (_) {}
-    }
-
-    return safeEdit(
-        ctx,
-        text,
-        productButtons(product.id)
-    );
-});
-
-bot.action("user_product_back", async (ctx) => {
-    await safeAnswer(ctx);
-
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    const data = getStateData(ctx);
-
-    const categoryId = data.categoryId;
-
-    if (!categoryId) {
-        clearState(ctx);
-
-        return safeEdit(
-            ctx,
-            "💎 KATEGORIYALAR",
-            Markup.inlineKeyboard([
-                [
-                    Markup.button.callback(
-                        "🔙 Asosiy menyu",
-                        "user_catalog_back"
-                    )
-                ]
-            ])
-        );
-    }
-
-    const category = getCategory(categoryId);
-
-    if (!category) {
-        clearState(ctx);
-        return safeEdit(ctx, "❌ Kategoriya topilmadi.");
-    }
-
-    const products = db.prepare(`
-        SELECT *
-        FROM products
-        WHERE category_id = ?
-        AND is_active = 1
-        ORDER BY id DESC
-    `).all(categoryId);
-
-    const buttons = products.map((product) => [
-        Markup.button.callback(
-            `${product.name} | ${product.model || "Model yo‘q"}`,
-            `user_product_${product.id}`
-        )
-    ]);
-
-    buttons.push([
-        Markup.button.callback(
-            "🔙 Kategoriyalar",
-            "user_catalog_back"
-        )
-    ]);
-
-    setState(ctx, "USER_CATEGORY", {
-        categoryId
-    });
-
-    return safeEdit(
-        ctx,
-        `${category.emoji} ${category.name}
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-Mahsulotni tanlang:`,
-        Markup.inlineKeyboard(buttons)
-    );
-});
-
-bot.action("user_catalog_back", async (ctx) => {
-    await safeAnswer(ctx);
-
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    const categories = db.prepare(`
-        SELECT *
-        FROM categories
-        WHERE is_active = 1
-        ORDER BY id ASC
-    `).all();
-
-    const buttons = categories.map((category) => [
-        Markup.button.callback(
-            `${category.emoji} ${category.name}`,
-            `user_cat_${category.id}`
-        )
-    ]);
-
-    buttons.push([
-        Markup.button.callback("🔙 Orqaga", "user_main_back")
-    ]);
-
-    setState(ctx, "USER_CATALOG");
-
-    return safeEdit(
-        ctx,
-        `💎 BIZDA NIMALAR BOR
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-Kategoriyani tanlang:`,
-        Markup.inlineKeyboard(buttons)
-    );
-});
-
-bot.action("user_main_back", async (ctx) => {
-    await safeAnswer(ctx);
-
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    clearState(ctx);
-
-    return ctx.reply(
-        "🏠 ASOSIY MENYU",
-        userMainKeyboard()
-    );
-});
-
-// ======================================================
-// ORDER START
-// ======================================================
-
-bot.action(/^order_product_(\d+)$/, async (ctx) => {
-    await safeAnswer(ctx);
-
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    const productId = Number(ctx.match[1]);
-
-    const product = getProduct(productId);
-
-    if (!product || !product.is_active) {
-        return ctx.reply("❌ Mahsulot topilmadi.");
-    }
-
-    setState(ctx, "USER_ORDER_MANAGER", {
-        productId,
-        categoryId: product.category_id,
-        productName: product.name,
-        model: product.model
-    });
-
-    return ctx.reply(
-        `🛒 OPTOM ZAKAZ BERISH
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-👔 ${product.name}
-🏷 ${product.model || "—"}
-
-👤 MAS’UL SHAXS
-
-Ism va familiyangizni kiriting:`,
-        backKeyboard()
-    );
-});
-
-// ======================================================
-// USER ORDER FSM
-// ======================================================
-
-async function processUserOrderText(ctx, text) {
-    const state = getState(ctx);
-    const data = getStateData(ctx);
-
-    if (!state || !state.startsWith("USER_ORDER_")) {
-        return false;
-    }
-
-    if (isBlocked(ctx)) {
-        await replyBlocked(ctx);
-        return true;
-    }
-
-    if (state === "USER_ORDER_MANAGER") {
-        if (text.length < 2) {
-            await ctx.reply("⚠️ Ism va familiyangizni to‘g‘ri kiriting.");
-            return true;
-        }
-
-        data.managerName = text;
-
-        setState(ctx, "USER_ORDER_PHONE", data);
-
-        await ctx.reply(
-            `📞 TELEFON
-
-Telefon raqamingizni yuboring:`,
-            Markup.keyboard([
-                [
-                    Markup.button.contactRequest(
-                        "📱 Telefon raqamimni yuborish"
-                    )
-                ],
-                ["🔙 Orqaga", "❌ Bekor qilish"]
-            ]).resize()
-        );
-
-        return true;
-    }
-
-    if (state === "USER_ORDER_QUANTITY") {
-        const quantity = Number(text.replace(/[^\d]/g, ""));
-
-        if (!quantity || quantity <= 0) {
-            await ctx.reply("⚠️ Miqdorni faqat raqam bilan kiriting.");
-            return true;
-        }
-
-        data.quantity = quantity;
-
-        setState(ctx, "USER_ORDER_SIZES", data);
-
-        await ctx.reply(
-            `📏 RAZMER
-
-Qaysi razmerlar kerakligini yozing:
-
-Masalan:
-28, 30, 32, 34`,
-            backKeyboard()
-        );
-
-        return true;
-    }
-
-    if (state === "USER_ORDER_SIZES") {
-        if (text.length < 1) {
-            await ctx.reply("⚠️ Razmerlarni kiriting.");
-            return true;
-        }
-
-        data.sizes = text;
-
-        setState(ctx, "USER_ORDER_REGION", data);
-
-        await ctx.reply(
-            `📍 HUDUD
-
-Qaysi viloyat yoki shahardansiz?`,
-            backKeyboard()
-        );
-
-        return true;
-    }
-
-    if (state === "USER_ORDER_REGION") {
-        data.region = text;
-
-        setState(ctx, "USER_ORDER_COMMENT", data);
-
-        await ctx.reply(
-            `📝 IZOH
-
-Qo‘shimcha izoh yozing.
-
-Izoh bo‘lmasa:
-Yo‘q`,
-            backKeyboard()
-        );
-
-        return true;
-    }
-
-    if (state === "USER_ORDER_COMMENT") {
-        data.comment = text;
-
-        const product = getProduct(data.productId);
-
-        if (!product) {
-            clearState(ctx);
-            await ctx.reply(
-                "❌ Mahsulot topilmadi.",
-                userMainKeyboard()
-            );
-            return true;
-        }
-
-        const preview = `📦 ZAKAZNI TEKSHIRISH
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-👔 Mahsulot: ${product.name}
-🏷 Model: ${product.model || "—"}
-
-👤 Mas’ul shaxs: ${data.managerName}
-📞 Telefon: ${data.phone}
-
-📦 Miqdor: ${data.quantity} dona
-📏 Razmer: ${data.sizes}
-📍 Hudud: ${data.region}
-
-📝 Izoh:
-${data.comment || "Yo‘q"}
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-Zakazni tasdiqlaysizmi?`;
-
-        setState(ctx, "USER_ORDER_CONFIRM", data);
-
-        await ctx.reply(
-            preview,
-            Markup.inlineKeyboard([
-                [
-                    Markup.button.callback(
-                        "✅ ZAKAZNI TASDIQLASH",
-                        "user_order_confirm"
-                    )
-                ],
-                [
-                    Markup.button.callback(
-                        "❌ BEKOR QILISH",
-                        "user_order_cancel"
-                    )
-                ]
-            ])
-        );
-
-        return true;
-    }
-
-    return false;
-}
-
-// ======================================================
-// ORDER CONTACT
-// ======================================================
-
-bot.on("contact", async (ctx, next) => {
-    const state = getState(ctx);
-
-    if (state !== "USER_ORDER_PHONE") {
-        return next();
-    }
-
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    const contact = ctx.message.contact;
-
-    if (Number(contact.user_id) !== Number(ctx.from.id)) {
-        return ctx.reply(
-            "⚠️ Iltimos, o‘zingizning telefon raqamingizni yuboring."
-        );
-    }
-
-    const data = getStateData(ctx);
-
-    data.phone = contact.phone_number;
-
-    db.prepare(`
-        UPDATE users
-        SET phone = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE telegram_id = ?
-    `).run(
-        contact.phone_number,
-        ctx.from.id
-    );
-
-    setState(ctx, "USER_ORDER_QUANTITY", data);
-
-    return ctx.reply(
-        `📦 MIQDOR
-
-Necha dona zakaz qilmoqchisiz?`,
-        backKeyboard()
-    );
-});
-
-// ======================================================
-// ORDER CONFIRM
-// ======================================================
-
-bot.action("user_order_confirm", async (ctx) => {
-    await safeAnswer(ctx);
-
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    const state = getState(ctx);
-
-    if (state !== "USER_ORDER_CONFIRM") {
-        return ctx.reply("❌ Zakaz sessiyasi topilmadi.");
-    }
-
-    const data = getStateData(ctx);
-
-    const product = getProduct(data.productId);
-
-    if (!product) {
-        clearState(ctx);
-        return ctx.reply(
-            "❌ Mahsulot topilmadi.",
-            userMainKeyboard()
-        );
-    }
-
-    const user = getUser(ctx.from.id);
-
-    const result = db.prepare(`
-        INSERT INTO orders
-        (
-            user_id,
-            product_id,
-            manager_name,
-            phone,
-            quantity,
-            sizes,
-            region,
-            comment,
-            status
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new')
-    `).run(
-        user.id,
-        product.id,
-        data.managerName,
-        data.phone,
-        data.quantity,
-        data.sizes,
-        data.region,
-        data.comment
-    );
-
-    const orderId = result.lastInsertRowid;
-
-    clearState(ctx);
-
-    await ctx.reply(
-        `✅ ZAKAZ MUVAFFAQIYATLI QABUL QILINDI
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-🆔 Zakaz #${orderId}
-
-👔 ${product.name}
-🏷 Model: ${product.model || "—"}
-
-📦 Miqdor: ${data.quantity} dona
-📏 Razmer: ${data.sizes}
-📍 Hudud: ${data.region}
-
-📊 Status: 🆕 Yangi
-
-Tez orada menejerimiz siz bilan bog‘lanadi.`,
-        userMainKeyboard()
-    );
-
-    const adminText = `🚨 YANGI ZAKAZ
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-🆔 Zakaz #${orderId}
-
-👤 Mijoz: ${data.managerName}
-📞 Telefon: ${data.phone}
-🆔 Telegram ID: ${ctx.from.id}
-
-👔 Mahsulot: ${product.name}
-🏷 Model: ${product.model || "—"}
-
-📦 Miqdor: ${data.quantity} dona
-📏 Razmer: ${data.sizes}
-📍 Hudud: ${data.region}
-
-📝 Izoh:
-${data.comment || "Yo‘q"}
-
-━━━━━━━━━━━━━━━━━━━━━━`;
-
-    for (const adminId of ADMIN_IDS) {
-        try {
-            await bot.telegram.sendMessage(
-                adminId,
-                adminText,
-                Markup.inlineKeyboard([
-                    [
-                        Markup.button.callback(
-                            "🔄 Ko‘rib chiqilmoqda",
-                            `order_status_${orderId}_processing`
-                        )
-                    ],
-                    [
-                        Markup.button.callback(
-                            "✅ Tasdiqlash",
-                            `order_status_${orderId}_confirmed`
-                        ),
-                        Markup.button.callback(
-                            "❌ Bekor qilish",
-                            `order_status_${orderId}_cancelled`
-                        )
-                    ]
-                ])
-            );
-        } catch (error) {
-            console.error(
-                `Admin ${adminId} ga zakaz yuborilmadi:`,
-                error.message
-            );
-        }
-    }
-});
-
-bot.action("user_order_cancel", async (ctx) => {
-    await safeAnswer(ctx);
-
-    ensureUser(ctx);
-
-    clearState(ctx);
+// ================================================================
+// 15. ADMIN HOME
+// ================================================================
+
+bot.hears("🏠 Asosiy Menyu", async (ctx) => {
+    clearSession(ctx.from.id);
 
     if (isAdmin(ctx.from.id)) {
-        return ctx.reply(
-            "⚙️ A-FARID ADMIN PANEL",
-            adminKeyboard()
-        );
+        return showAdminPanel(ctx);
     }
 
-    return ctx.reply(
-        "❌ Zakaz bekor qilindi.",
-        userMainKeyboard()
-    );
+    return showMainMenu(ctx);
 });
 
-// ======================================================
-// MY ORDERS
-// ======================================================
+// ================================================================
+// 16. ADMIN COMMAND
+// ================================================================
 
-bot.hears("📦 Mening Zakazlarim", async (ctx) => {
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
+bot.command("admin", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) {
+        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
     }
 
-    clearState(ctx);
+    return showAdminPanel(ctx);
+});
 
-    const user = getUser(ctx.from.id);
+// ================================================================
+// 17. USER: BIZDA NIMALAR BOR
+// ================================================================
 
-    const orders = db.prepare(`
-        SELECT
-            o.*,
-            p.name AS product_name,
-            p.model
-        FROM orders o
-        JOIN products p ON p.id = o.product_id
-        WHERE o.user_id = ?
-        ORDER BY o.id DESC
-    `).all(user.id);
-
-    if (orders.length === 0) {
-        return ctx.reply(
-            `📦 MENING ZAKAZLARIM
+bot.hears("💎 Bizda Nimalar Bor", async (ctx) => {
+    await ctx.reply(
+        `<b>💎 BIZDA NIMALAR BOR?</b>
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
-Sizda hozircha zakazlar mavjud emas.`,
-            userMainKeyboard()
-        );
-    }
+👦 <b>1 yoshdan 16 yoshgacha:</b>
 
-    for (const order of orders.slice(0, 20)) {
-        await ctx.reply(
-            formatOrder(order)
-        );
-    }
-
-    return ctx.reply(
-        "🏠 Asosiy menyu",
-        userMainKeyboard()
-    );
-});
-
-// ======================================================
-// COMPLAINT START
-// ======================================================
-
-bot.hears("📝 Shikoyat qoldirish", async (ctx) => {
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    setState(ctx, "USER_COMPLAINT_MESSAGE");
-
-    return ctx.reply(
-        `📝 SHIKOYAT QOLDIRISH
+🎓 Maktab pidjaklari
+👖 Shimlar
+👔 Kostyum-shimlar
+🤵 Klassik kostyumlar
+🧒 Detskiy kostyumlar
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
-Shikoyatingizni yozing:`,
-        backKeyboard()
+⚠️ <b>FAQAT OPTOM SAVDO</b>
+
+Donalab sotilmaydi.
+
+👇 Kategoriyani tanlang:`,
+        { parse_mode: "HTML", ...backKeyboard() }
     );
+
+    await ctx.reply("📂 Mahsulot turini tanlang:", userCategoryKeyboard());
 });
 
-// ======================================================
-// COMPLAINT FSM
-// ======================================================
+// ================================================================
+// 18. USER CATEGORY CALLBACK
+// ================================================================
 
-async function processComplaintText(ctx, text) {
-    const state = getState(ctx);
-    const data = getStateData(ctx);
+for (let i = 0; i < CATEGORIES.length; i++) {
+    bot.action(`user_cat_${i}`, async (ctx) => {
+        if (isAdmin(ctx.from.id)) {
+            await ctx.answerCbQuery();
+        } else {
+            const user = getUser(ctx.from.id);
 
-    if (!state || !state.startsWith("USER_COMPLAINT_")) {
-        return false;
-    }
-
-    if (isBlocked(ctx)) {
-        await replyBlocked(ctx);
-        return true;
-    }
-
-    if (state === "USER_COMPLAINT_MESSAGE") {
-        data.message = text;
-
-        setState(ctx, "USER_COMPLAINT_PHONE", data);
-
-        await ctx.reply(
-            `📞 TELEFON RAQAMINGIZNI YUBORING`,
-            Markup.keyboard([
-                [
-                    Markup.button.contactRequest(
-                        "📱 Telefon raqamimni yuborish"
-                    )
-                ],
-                ["🔙 Orqaga", "❌ Bekor qilish"]
-            ]).resize()
-        );
-
-        return true;
-    }
-
-    if (state === "USER_COMPLAINT_STORE") {
-        data.storeName = text;
-
-        const user = getUser(ctx.from.id);
-
-        const result = db.prepare(`
-            INSERT INTO complaints
-            (
-                user_id,
-                message,
-                phone,
-                store_name,
-                status
-            )
-            VALUES (?, ?, ?, ?, 'new')
-        `).run(
-            user.id,
-            data.message,
-            data.phone,
-            data.storeName
-        );
-
-        const complaintId = result.lastInsertRowid;
-
-        clearState(ctx);
-
-        await ctx.reply(
-            `✅ SHIKOYATINGIZ QABUL QILINDI
-
-🆔 Shikoyat #${complaintId}
-
-Administratorlarimiz ko‘rib chiqadi.`,
-            userMainKeyboard()
-        );
-
-        const adminText = `📝 YANGI SHIKOYAT
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-🆔 Shikoyat #${complaintId}
-
-👤 Mijoz: ${ctx.from.first_name || "—"}
-🆔 Telegram ID: ${ctx.from.id}
-
-📞 Telefon: ${data.phone}
-🏪 Do‘kon: ${data.storeName}
-
-📝 Shikoyat:
-${data.message}
-
-━━━━━━━━━━━━━━━━━━━━━━`;
-
-        for (const adminId of ADMIN_IDS) {
-            try {
-                await bot.telegram.sendMessage(
-                    adminId,
-                    adminText
-                );
-            } catch (error) {
-                console.error(
-                    `Admin ${adminId} ga shikoyat yuborilmadi:`,
-                    error.message
-                );
+            if (!user || !user.phone) {
+                await ctx.answerCbQuery("Avval telefon raqamingizni yuboring.", { show_alert: true });
+                return ctx.reply("📞 Avval telefon raqamingizni yuboring.", phoneKeyboard());
             }
+
+            if (user.is_blocked === 1) {
+                return ctx.answerCbQuery("Siz bloklangansiz.", { show_alert: true });
+            }
+
+            await ctx.answerCbQuery();
         }
 
-        return true;
-    }
+        const products = db.prepare(`
+            SELECT *
+            FROM products
+            WHERE category = ?
+            AND is_active = 1
+            ORDER BY id DESC
+        `).all(CATEGORIES[i]);
 
-    return false;
+        if (!products.length) {
+            return ctx.reply("📭 Ushbu kategoriyada hozircha mahsulot mavjud emas.", backKeyboard());
+        }
+
+        for (const product of products) {
+            const keyboard = Markup.inlineKeyboard([
+                [Markup.button.callback("🛒 OPTOM ZAKAZ BERISH", `order_product_${product.id}`)]
+            ]);
+
+            const text = productText(product);
+
+            if (product.photo_id) {
+                try {
+                    await ctx.replyWithPhoto(product.photo_id, { caption: text, parse_mode: "HTML", ...keyboard });
+                } catch {
+                    await ctx.reply(text, { parse_mode: "HTML", ...keyboard });
+                }
+            } else {
+                await ctx.reply(text, { parse_mode: "HTML", ...keyboard });
+            }
+        }
+    });
 }
 
-// Complaint contact
-bot.on("contact", async (ctx, next) => {
-    const state = getState(ctx);
+// ================================================================
+// 19. PRODUCT TEXT
+// ================================================================
 
-    if (state !== "USER_COMPLAINT_PHONE") {
-        return next();
+function productText(product) {
+    let text =
+        `<b>✨ A-FARID STYLE TURKEY</b>
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+👔 <b>${escapeHtml(product.name)}</b>
+
+🏷 <b>Model:</b> ${escapeHtml(product.model || "-")}
+👦 <b>Yosh:</b> ${escapeHtml(product.age || "-")}
+📏 <b>Razmer:</b> ${escapeHtml(product.sizes || "-")}
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+💰 <b>Optom narxi:</b> ${escapeHtml(product.price || "-")}`;
+
+    if (product.description) {
+        text += `
+
+📝 <b>Tavsif:</b>
+${escapeHtml(product.description)}`;
     }
 
-    ensureUser(ctx);
+    text += `
 
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
+━━━━━━━━━━━━━━━━━━━━━━
 
-    const contact = ctx.message.contact;
+⚠️ <b>FAQAT OPTOM SAVDO</b>
+Donalab sotilmaydi.`;
 
-    if (Number(contact.user_id) !== Number(ctx.from.id)) {
+    return text;
+}
+
+// ================================================================
+// 20. NEWS
+// ================================================================
+
+bot.hears("📰 Kunlik Yangiliklar", async (ctx) => {
+    const products = db.prepare(`
+        SELECT *
+        FROM products
+        WHERE is_active = 1
+        ORDER BY id DESC
+        LIMIT 10
+    `).all();
+
+    if (!products.length) {
         return ctx.reply(
-            "⚠️ Iltimos, o‘zingizning telefon raqamingizni yuboring."
+            `<b>📰 KUNLIK YANGILIKLAR</b>
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+Hozircha yangi mahsulotlar kiritilmagan.
+
+Tez orada yangi kolleksiyalar shu yerda paydo bo‘ladi. ✨`,
+            { parse_mode: "HTML", ...backKeyboard() }
         );
     }
 
-    const data = getStateData(ctx);
+    await ctx.reply(
+        `<b>📰 KUNLIK YANGILIKLAR</b>
 
-    data.phone = contact.phone_number;
+━━━━━━━━━━━━━━━━━━━━━━
 
-    db.prepare(`
-        UPDATE users
-        SET phone = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE telegram_id = ?
-    `).run(
-        contact.phone_number,
-        ctx.from.id
+A-FARID STYLE TURKEY yangi mahsulotlari:`,
+        { parse_mode: "HTML", ...backKeyboard() }
     );
 
-    setState(ctx, "USER_COMPLAINT_STORE", data);
+    for (const product of products) {
+        const keyboard = Markup.inlineKeyboard([
+            [Markup.button.callback("🛒 ZAKAZ BERISH", `order_product_${product.id}`)]
+        ]);
 
-    return ctx.reply(
-        `🏪 DO‘KON NOMI
-
-Do‘kon nomini kiriting:`,
-        backKeyboard()
-    );
+        if (product.photo_id) {
+            try {
+                await ctx.replyWithPhoto(product.photo_id, { caption: productText(product), parse_mode: "HTML", ...keyboard });
+            } catch {
+                await ctx.reply(productText(product), { parse_mode: "HTML", ...keyboard });
+            }
+        } else {
+            await ctx.reply(productText(product), { parse_mode: "HTML", ...keyboard });
+        }
+    }
 });
 
-// ======================================================
-// INFO MENUS
-// ======================================================
+// ================================================================
+// 21. FACTORY
+// ================================================================
 
 bot.hears("🏢 Fabrika Haqida", async (ctx) => {
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    return ctx.reply(
-        `🏢 FABRIKA HAQIDA
+    await ctx.reply(
+        `<b>🏢 A-FARID FABRIKASI HAQIDA</b>
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
-🏛 A-FARID STYLE TURKEY
+<b>AFARID | 1998-yildan beri</b>
 
-AFARID | 1998-yildan beri
+A-FARID Style Turkey — 1 yoshdan 16 yoshgacha bo‘lgan bolalar uchun premium klassik kiyimlar ishlab chiqaruvchi kompaniya.
 
-Premium sifat.
-Mukammal uslub.
+Asosiy yo‘nalishlarimiz:
 
-👦 1–16 yoshdagi bolalar uchun
-premium klassik kiyimlar.
-
-📦 Faqat optom savdo.`,
-        userMainKeyboard()
-    );
-});
-
-bot.hears("📰 Kunlik Yangiliklar", async (ctx) => {
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    return ctx.reply(
-        `📰 KUNLIK YANGILIKLAR
+👔 Klassik kostyumlar
+👖 Kostyum shimlar
+🧥 Pidjaklar
+🎓 Maktab pidjaklari
+🧒 Detskiy kostyumlar
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
-Yangiliklar va yangi mahsulotlar
-tez orada shu bo‘limda e’lon qilinadi.`,
-        userMainKeyboard()
+<b>Bizning ustunliklarimiz:</b>
+
+✨ Premium sifat
+✂️ Mukammal bichim
+🛡 Qulay va chidamli mahsulotlar
+👔 Zamonaviy dizayn
+🌍 Xalqaro bozorga yo‘naltirilgan ishlab chiqarish
+✈️ Butun dunyo bo‘ylab yetkazib berish
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+Sizning ishonchingiz — bizning bosh maqsadimiz! 🤝
+
+⚡️ <b>FAQAT OPTOM SAVDO</b>
+Donalab sotilmaydi.`,
+        { parse_mode: "HTML", ...backKeyboard() }
     );
 });
+
+// ================================================================
+// 22. CONTACT INFO
+// ================================================================
 
 bot.hears("📞 Biz bilan Bog‘lanish", async (ctx) => {
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    return ctx.reply(
-        `📞 BIZ BILAN BOG‘LANISH
+    await ctx.reply(
+        `<b>📞 BIZ BILAN BOG‘LANISH</b>
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
-☎️ Telefon raqamlarimiz:
+☎️ <b>Telefon raqamlarimiz:</b>
 
 📞 +998 90 798 74 74
 📞 +998 91 354 61 61
 📞 +998 91 052 74 74
-📞 +998 91 341 74 74`,
-        Markup.inlineKeyboard([
-            [
-                Markup.button.url(
-                    "💬 Telegram",
-                    "https://t.me/afarid_official"
-                )
-            ],
-            [
-                Markup.button.callback(
-                    "🔙 Orqaga",
-                    "user_main_back"
-                )
-            ]
-        ])
-    );
-});
-
-bot.hears("🌐 Rasmiy Tarmoqlar", async (ctx) => {
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    return ctx.reply(
-        `🌐 RASMIY TARMOQLAR
+📞 +998 91 341 74 74
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
-A-FARID STYLE TURKEY rasmiy sahifalari:`,
-        Markup.inlineKeyboard([
-            [
-                Markup.button.url(
-                    "💬 Telegram",
-                    "https://t.me/afarid_official"
-                )
-            ],
-            [
-                Markup.button.url(
-                    "📸 Instagram",
-                    "https://instagram.com/"
-                )
-            ],
-            [
-                Markup.button.url(
-                    "▶️ YouTube",
-                    "https://youtube.com/"
-                )
-            ],
-            [
-                Markup.button.url(
-                    "🛒 Online do‘kon",
-                    "https://afarid.uz/"
-                )
-            ],
-            [
-                Markup.button.callback(
-                    "🔙 Orqaga",
-                    "user_main_back"
-                )
-            ]
-        ])
+💬 Menejer bilan bog‘lanish uchun quyidagi tugmalardan foydalaning.
+
+A-FARID STYLE TURKEY jamoasi sizga yordam berishga tayyor. 🤝`,
+        { parse_mode: "HTML", ...Markup.inlineKeyboard([
+            [Markup.button.url("💬 Menejer 1 bilan yozishish", "https://t.me/afarid_official")],
+            [Markup.button.url("💬 Menejer 2 bilan yozishish", "https://t.me/afarid_textile")]
+        ]) }
     );
 });
 
+// ================================================================
+// 23. SOCIAL NETWORKS
+// ================================================================
+
+bot.hears("🌐 Rasmiy Tarmoqlar", async (ctx) => {
+    await ctx.reply(
+        `<b>🌐 RASMIY IJTIMOIY TARMOQLARIMIZ</b>
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+Bizni kuzatib boring! 👇
+
+📱 Telegram — @afarid_fashion
+📸 Instagram / Threads — @afarid_0fficial
+▶️ YouTube — @AfaridTextil
+🛍 Online do‘kon — afarid.uz`,
+        { parse_mode: "HTML", ...Markup.inlineKeyboard([
+            [Markup.button.url("📱 Telegram", "https://t.me/afarid_fashion")],
+            [Markup.button.url("📸 Instagram / Threads", "https://www.threads.com/@afarid_0fficial")],
+            [Markup.button.url("▶️ YouTube", "https://www.youtube.com/@AfaridTextil")],
+            [Markup.button.url("🛍 Online do‘kon", "https://afarid.uz/")]
+        ]) }
+    );
+});
+
+// ================================================================
+// 24. TASHKENT SHOP
+// ================================================================
+
 bot.hears("🏬 Toshkent Do‘koni", async (ctx) => {
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    return ctx.reply(
-        `🏬 TOSHKENT DO‘KONI
+    await ctx.reply(
+        `<b>🏬 TOSHKENT DO‘KONI</b>
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
 📞 Telefon: +998 90 798 74 74
 👤 Telegram: @afarid_official
 
-📍 Manzil:
+📍 <b>Manzil:</b>
 Toshkent shahri,
 Abu Saxiy savdo markazi,
 Gipermarketi,
 3-etaj, 318-do‘kon
 
 🕐 Ish vaqti: 03:00 — 17:00
-📅 Seshanba — Yakshanba
+📅 Ish kunlari: Seshanbadan — Yakshanbagacha
 🔴 Dam olish: Dushanba`,
-        userMainKeyboard()
+        { parse_mode: "HTML", ...Markup.inlineKeyboard([
+            [Markup.button.url("💬 @afarid_official", "https://t.me/afarid_official")]
+        ]) }
     );
 });
 
+// ================================================================
+// 25. NAMANGAN FACTORY
+// ================================================================
+
 bot.hears("🏭 Namangan Fabrika", async (ctx) => {
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    return ctx.reply(
-        `🏭 NAMANGAN FABRIKA
+    await ctx.reply(
+        `<b>🏭 NAMANGAN FABRIKA</b>
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
-📍 Namangan shahri,
+📍 <b>Manzil:</b>
+Namangan shahri,
 Sanoatchi ko‘chasi, 3-uy.
 
 📞 +998 91 341 74 74
 📞 +998 91 354 61 61
 
-🕐 08:00 — 17:00
-📅 Dushanba — Yakshanba
-🔴 Dam olish: Seshanba`,
-        userMainKeyboard()
-    );
-});
-
-// ======================================================
-// ADMIN — USERS
-// ======================================================
-
-bot.hears("👥 Foydalanuvchilar", async (ctx) => {
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
-
-    clearState(ctx);
-
-    setState(ctx, "ADMIN_USERS", {
-        page: 0
-    });
-
-    return showAdminUsers(ctx, 0);
-});
-
-async function showAdminUsers(ctx, page = 0) {
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
-
-    const limit = 8;
-    const offset = page * limit;
-
-    const users = db.prepare(`
-        SELECT *
-        FROM users
-        ORDER BY id DESC
-        LIMIT ? OFFSET ?
-    `).all(limit, offset);
-
-    const total = db
-        .prepare("SELECT COUNT(*) AS count FROM users")
-        .get().count;
-
-    if (users.length === 0) {
-        return ctx.reply(
-            "👥 Foydalanuvchilar topilmadi.",
-            adminBackKeyboard()
-        );
-    }
-
-    for (const user of users) {
-        const status = user.is_blocked
-            ? "🚫 Bloklangan"
-            : "🟢 Aktiv";
-
-        const text = `👤 FOYDALANUVCHI
+🕐 Ish vaqti: 08:00 — 17:00
+📅 Ish kunlari: Dushanbadan — Yakshanbagacha
+🔴 Dam olish: Seshanba
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
-👤 Ism: ${user.first_name || "—"} ${user.last_name || ""}
-🔗 Username: ${user.username ? "@" + user.username : "—"}
-🆔 Telegram ID: ${user.telegram_id}
-📞 Telefon: ${user.phone || "—"}
-🕐 Ro‘yxatdan o‘tgan: ${user.created_at}
-📊 Status: ${status}`;
-
-        const buttons = [];
-
-        if (user.is_blocked) {
-            buttons.push([
-                Markup.button.callback(
-                    "🔓 BLOKDAN CHIQARISH",
-                    `unblock_user_${user.telegram_id}`
-                )
-            ]);
-        } else {
-            buttons.push([
-                Markup.button.callback(
-                    "🚫 BLOCK",
-                    `block_user_${user.telegram_id}`
-                )
-            ]);
-        }
-
-        await ctx.reply(
-            text,
-            Markup.inlineKeyboard(buttons)
-        );
-    }
-
-    const nav = [];
-
-    if (page > 0) {
-        nav.push(
-            Markup.button.callback(
-                "⬅️ Oldingi",
-                `admin_users_page_${page - 1}`
-            )
-        );
-    }
-
-    if (offset + users.length < total) {
-        nav.push(
-            Markup.button.callback(
-                "Keyingi ➡️",
-                `admin_users_page_${page + 1}`
-            )
-        );
-    }
-
-    if (nav.length) {
-        await ctx.reply(
-            `📄 Sahifa: ${page + 1}`,
-            Markup.inlineKeyboard([nav])
-        );
-    }
-
-    return ctx.reply(
-        "⚙️ Admin panelga qaytish:",
-        adminBackKeyboard()
+A-FARID STYLE TURKEY ishlab chiqarish jamoasi. 🇺🇿`,
+        { parse_mode: "HTML", ...backKeyboard() }
     );
-}
-
-bot.action(/^admin_users_page_(\d+)$/, async (ctx) => {
-    await safeAnswer(ctx);
-
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
-
-    return showAdminUsers(ctx, Number(ctx.match[1]));
 });
 
-// ======================================================
-// BLOCK
-// ======================================================
+// ================================================================
+// 26. ORDER START
+// ================================================================
 
-bot.action(/^block_user_(\d+)$/, async (ctx) => {
-    await safeAnswer(ctx);
+bot.action(/^order_product_(\d+)$/, async (ctx) => {
+    const userId = ctx.from.id;
 
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
+    if (!isAdmin(userId)) {
+        const user = getUser(userId);
+
+        if (!user || !user.phone) {
+            await ctx.answerCbQuery("Avval telefon raqamingizni yuboring.", { show_alert: true });
+            return ctx.reply("📞 Botdan foydalanish uchun avval telefon raqamingizni yuboring.", phoneKeyboard());
+        }
+
+        if (user.is_blocked === 1) {
+            return ctx.answerCbQuery("Siz bloklangansiz.", { show_alert: true });
+        }
     }
 
-    const telegramId = Number(ctx.match[1]);
+    const product = db.prepare(`
+        SELECT *
+        FROM products
+        WHERE id = ?
+        AND is_active = 1
+    `).get(Number(ctx.match[1]));
 
-    if (isAdmin(telegramId)) {
-        return ctx.reply("❌ Adminni bloklash mumkin emas.");
+    if (!product) {
+        return ctx.answerCbQuery("❌ Mahsulot topilmadi.", { show_alert: true });
     }
 
-    const user = getUser(telegramId);
+    await ctx.answerCbQuery();
 
-    if (!user) {
-        return ctx.reply("❌ Foydalanuvchi topilmadi.");
-    }
-
-    db.prepare(`
-        UPDATE users
-        SET is_blocked = 1,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE telegram_id = ?
-    `).run(telegramId);
+    setSession(userId, "USER_ORDER_MANAGER", { product });
 
     await ctx.reply(
-        `🚫 FOYDALANUVCHI BLOKLANDI
+        `<b>👤 MAS’UL SHAXS</b>
 
-🆔 Telegram ID: ${telegramId}`
+Ism va familiyangizni kiriting:`,
+        { parse_mode: "HTML", ...backCancelKeyboard() }
     );
+});
+
+// ================================================================
+// 27. ORDER CONFIRM KEYBOARD
+// ================================================================
+
+function orderConfirmKeyboard() {
+    return Markup.inlineKeyboard([
+        [Markup.button.callback("✅ ZAKAZNI TASDIQLASH", "confirm_user_order")],
+        [Markup.button.callback("❌ BEKOR QILISH", "cancel_user_order")]
+    ]);
+}
+
+// ================================================================
+// 28. USER ORDER TEXT STATES
+// ================================================================
+
+function handleUserOrderText(ctx, state, text) {
+    const data = state.data;
+
+    if (state.state === "USER_ORDER_MANAGER") {
+        if (text.length < 2) return ctx.reply("❌ Ism va familiyangizni to‘liq kiriting.", backCancelKeyboard());
+        data.managerName = text;
+        const user = getUser(ctx.from.id);
+        if (user && user.phone) {
+            data.phone = user.phone;
+            setSession(ctx.from.id, "USER_ORDER_QUANTITY", data);
+            return ctx.reply(`<b>📦 MIQDOR</b>\n\nNecha dona zakaz qilmoqchisiz?`, { parse_mode: "HTML", ...backKeyboard() });
+        }
+        setSession(ctx.from.id, "USER_ORDER_PHONE", data);
+        return ctx.reply(`<b>📞 TELEFON</b>\n\nTelefon raqamingizni yuboring:`, { parse_mode: "HTML", ...phoneKeyboard() });
+    }
+
+    if (state.state === "USER_ORDER_PHONE") {
+        const phone = normalizePhone(text);
+        if (!isValidPhone(phone)) return ctx.reply("❌ Telefon raqami noto‘g‘ri.\n\nMasalan: +998901234567", phoneKeyboard());
+        data.phone = phone;
+        db.prepare(`UPDATE users SET phone = ? WHERE telegram_id = ?`).run(phone, ctx.from.id);
+        setSession(ctx.from.id, "USER_ORDER_QUANTITY", data);
+        return ctx.reply(`<b>📦 MIQDOR</b>\n\nNecha dona zakaz qilmoqchisiz?`, { parse_mode: "HTML", ...backKeyboard() });
+    }
+
+    if (state.state === "USER_ORDER_QUANTITY") {
+        if (!isValidQuantity(text)) return ctx.reply("❌ Miqdorni faqat musbat son bilan kiriting.", backKeyboard());
+        data.quantity = Number(text);
+        setSession(ctx.from.id, "USER_ORDER_SIZES", data);
+        return ctx.reply(`<b>📏 RAZMER</b>\n\nQaysi razmerlar kerak?\n\nMavjud razmerlar:\n${escapeHtml(data.product.sizes || "Ko‘rsatilmagan")}`, { parse_mode: "HTML", ...backKeyboard() });
+    }
+
+    if (state.state === "USER_ORDER_SIZES") {
+        if (text.length < 1) return ctx.reply("❌ Razmerlarni kiriting.", backKeyboard());
+        data.sizes = text;
+        setSession(ctx.from.id, "USER_ORDER_REGION", data);
+        return ctx.reply(`<b>📍 HUDUD</b>\n\nQaysi viloyat yoki shahardansiz?`, { parse_mode: "HTML", ...backKeyboard() });
+    }
+
+    if (state.state === "USER_ORDER_REGION") {
+        if (text.length < 2) return ctx.reply("❌ Hududni kiriting.", backKeyboard());
+        data.region = text;
+        setSession(ctx.from.id, "USER_ORDER_COMMENT", data);
+        return ctx.reply(`<b>📝 IZOH</b>\n\nQo‘shimcha izoh yozing.\n\nIzoh bo‘lmasa:\n<b>Yo‘q</b> deb yozing.`, { parse_mode: "HTML", ...backKeyboard() });
+    }
+
+    if (state.state === "USER_ORDER_COMMENT") {
+        data.comment = text;
+        setSession(ctx.from.id, "USER_ORDER_CONFIRM", data);
+
+        const summary =
+            `<b>🛒 ZAKAZNI TEKSHIRISH</b>
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+👔 <b>Mahsulot:</b> ${escapeHtml(data.product.name)}
+🏷 <b>Model:</b> ${escapeHtml(data.product.model)}
+👦 <b>Yosh:</b> ${escapeHtml(data.product.age)}
+📏 <b>Razmer:</b> ${escapeHtml(data.sizes)}
+💰 <b>Optom narxi:</b> ${escapeHtml(data.product.price)}
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+👤 <b>Mas’ul:</b> ${escapeHtml(data.managerName)}
+📞 <b>Telefon:</b> ${escapeHtml(data.phone)}
+📦 <b>Miqdor:</b> ${data.quantity} dona
+📍 <b>Hudud:</b> ${escapeHtml(data.region)}
+📝 <b>Izoh:</b> ${escapeHtml(data.comment)}
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+⚠️ <b>FAQAT OPTOM SAVDO</b>`;
+
+        return ctx.reply(summary, { parse_mode: "HTML", ...orderConfirmKeyboard() });
+    }
+
+    return null;
+}
+
+// ================================================================
+// 29. CONFIRM ORDER
+// ================================================================
+
+bot.action("confirm_user_order", async (ctx) => {
+    const state = getSession(ctx.from.id);
+    if (!state || state.state !== "USER_ORDER_CONFIRM") return ctx.answerCbQuery("Zakaz sessiyasi topilmadi.");
+    const data = state.data;
 
     try {
-        await bot.telegram.sendMessage(
-            telegramId,
-            blockedMessage()
-        );
-    } catch (_) {}
+        const result = db.prepare(`
+            INSERT INTO orders (telegram_id, product_id, manager_name, phone, quantity, sizes, region, comment, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'NEW')
+        `).run(ctx.from.id, data.product.id, data.managerName, data.phone, data.quantity, data.sizes, data.region, data.comment);
 
-    return;
-});
+        clearSession(ctx.from.id);
+        await ctx.answerCbQuery("Zakaz qabul qilindi!");
+        try { await ctx.editMessageReplyMarkup({ inline_keyboard: [] }); } catch {}
 
-bot.action(/^unblock_user_(\d+)$/, async (ctx) => {
-    await safeAnswer(ctx);
-
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
-
-    const telegramId = Number(ctx.match[1]);
-
-    db.prepare(`
-        UPDATE users
-        SET is_blocked = 0,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE telegram_id = ?
-    `).run(telegramId);
-
-    await ctx.reply(
-        `🔓 FOYDALANUVCHI BLOKDAN CHIQARILDI
-
-🆔 Telegram ID: ${telegramId}`
-    );
-});
-
-// ======================================================
-// BLOCKED USERS
-// ======================================================
-
-bot.hears("🚫 Bloklanganlar", async (ctx) => {
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
-
-    clearState(ctx);
-
-    const users = db.prepare(`
-        SELECT *
-        FROM users
-        WHERE is_blocked = 1
-        ORDER BY id DESC
-    `).all();
-
-    if (users.length === 0) {
-        return ctx.reply(
-            `🚫 BLOKLANGANLAR
-
-Hozircha bloklangan foydalanuvchi yo‘q.`,
-            adminBackKeyboard()
-        );
-    }
-
-    for (const user of users.slice(0, 50)) {
         await ctx.reply(
-            `🚫 ${user.first_name || "Noma’lum"}
+            `<b>✅ ZAKAZINGIZ QABUL QILINDI!</b>
 
-🆔 ${user.telegram_id}
-📞 ${user.phone || "—"}`,
-            Markup.inlineKeyboard([
-                [
-                    Markup.button.callback(
-                        "🔓 BLOKDAN CHIQARISH",
-                        `unblock_user_${user.telegram_id}`
-                    )
-                ]
-            ])
+━━━━━━━━━━━━━━━━━━━━━━
+
+🆔 <b>Zakaz:</b> #${result.lastInsertRowid}
+
+Menejerimiz tez orada siz bilan bog‘lanadi.
+
+🤝 A-FARID STYLE TURKEY`,
+            { parse_mode: "HTML", ...mainKeyboard() }
+        );
+
+        await sendToAdmins(
+            `<b>🚨 YANGI ZAKAZ</b>
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+🆔 <b>Zakaz:</b> #${result.lastInsertRowid}
+
+👔 <b>Mahsulot:</b> ${escapeHtml(data.product.name)}
+🏷 <b>Model:</b> ${escapeHtml(data.product.model)}
+📏 <b>Razmer:</b> ${escapeHtml(data.sizes)}
+📦 <b>Miqdor:</b> ${data.quantity} dona
+
+👤 <b>Mas’ul:</b> ${escapeHtml(data.managerName)}
+📞 <b>Telefon:</b> ${escapeHtml(data.phone)}
+📍 <b>Hudud:</b> ${escapeHtml(data.region)}
+📝 <b>Izoh:</b> ${escapeHtml(data.comment)}
+
+🆔 <b>Telegram ID:</b> ${ctx.from.id}`
+        );
+    } catch (error) {
+        console.error("ORDER INSERT ERROR:", error);
+        return ctx.answerCbQuery("❌ Zakazni saqlashda xatolik.", { show_alert: true });
+    }
+});
+
+// ================================================================
+// 30. CANCEL ORDER
+// ================================================================
+
+bot.action("cancel_user_order", async (ctx) => {
+    clearSession(ctx.from.id);
+    try {
+        await ctx.answerCbQuery("Zakaz bekor qilindi.");
+        await ctx.editMessageReplyMarkup({ inline_keyboard: [] });
+    } catch {}
+
+    if (isAdmin(ctx.from.id)) return showAdminPanel(ctx);
+    return ctx.reply("❌ Zakaz bekor qilindi.", mainKeyboard());
+});
+
+// ================================================================
+// 31. MY ORDERS
+// ================================================================
+
+bot.hears("📦 Mening Zakazlarim", async (ctx) => {
+    const orders = db.prepare(`
+        SELECT orders.*, products.name AS product_name, products.model AS product_model
+        FROM orders
+        LEFT JOIN products ON products.id = orders.product_id
+        WHERE orders.telegram_id = ?
+        ORDER BY orders.id DESC
+    `).all(ctx.from.id);
+
+    if (!orders.length) {
+        return ctx.reply(
+            `<b>📦 MENING ZAKAZLARIM</b>
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+Sizda hozircha zakazlar mavjud emas.`,
+            { parse_mode: "HTML", ...backKeyboard() }
         );
     }
 
-    return ctx.reply(
-        "⚙️ Admin panel:",
-        adminBackKeyboard()
+    let message = `<b>📦 MENING ZAKAZLARIM</b>\n\n`;
+    for (const order of orders) {
+        message +=
+            `━━━━━━━━━━━━━━━━━━━━━━
+
+🆔 <b>Zakaz #${order.id}</b>
+
+👔 ${escapeHtml(order.product_name || "Mahsulot")}
+🏷 Model: ${escapeHtml(order.product_model || "-")}
+📦 Miqdor: ${order.quantity} dona
+📏 Razmer: ${escapeHtml(order.sizes)}
+📍 Hudud: ${escapeHtml(order.region)}
+📊 Status: ${formatStatus(order.status)}
+🕐 Sana: ${escapeHtml(order.created_at)}
+
+`;
+    }
+    await ctx.reply(message, { parse_mode: "HTML", ...backKeyboard() });
+});
+
+// ================================================================
+// 32. COMPLAINT START
+// ================================================================
+
+bot.hears("📝 Shikoyat qoldirish", async (ctx) => {
+    setSession(ctx.from.id, "USER_COMPLAINT_MESSAGE", {});
+    await ctx.reply(
+        `<b>📝 SHIKOYAT QOLDIRISH</b>
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+Muammo yoki shikoyatingizni yozing:`,
+        { parse_mode: "HTML", ...backCancelKeyboard() }
     );
 });
 
-// ======================================================
-// ADMIN ADD PRODUCT
-// ======================================================
+// ================================================================
+// 33. COMPLAINT TEXT
+// ================================================================
+
+function handleComplaintText(ctx, state, text) {
+    const data = state.data;
+
+    if (state.state === "USER_COMPLAINT_MESSAGE") {
+        if (text.length < 3) return ctx.reply("❌ Shikoyat matnini batafsilroq yozing.", backCancelKeyboard());
+        data.message = text;
+        const user = getUser(ctx.from.id);
+        if (user && user.phone) {
+            data.phone = user.phone;
+            setSession(ctx.from.id, "USER_COMPLAINT_STORE", data);
+            return ctx.reply(`<b>🏪 DO‘KON NOMI</b>\n\nDo‘kon nomini kiriting:`, { parse_mode: "HTML", ...backKeyboard() });
+        }
+        setSession(ctx.from.id, "USER_COMPLAINT_PHONE", data);
+        return ctx.reply(`<b>📞 TELEFON</b>\n\nTelefon raqamingizni yuboring:`, { parse_mode: "HTML", ...phoneKeyboard() });
+    }
+
+    if (state.state === "USER_COMPLAINT_PHONE") {
+        const phone = normalizePhone(text);
+        if (!isValidPhone(phone)) return ctx.reply("❌ Telefon raqami noto‘g‘ri.", phoneKeyboard());
+        data.phone = phone;
+        db.prepare(`UPDATE users SET phone = ? WHERE telegram_id = ?`).run(phone, ctx.from.id);
+        setSession(ctx.from.id, "USER_COMPLAINT_STORE", data);
+        return ctx.reply(`<b>🏪 DO‘KON NOMI</b>\n\nDo‘kon nomini kiriting:`, { parse_mode: "HTML", ...backKeyboard() });
+    }
+
+    if (state.state === "USER_COMPLAINT_STORE") {
+        if (text.length < 2) return ctx.reply("❌ Do‘kon nomini kiriting.", backKeyboard());
+        data.storeName = text;
+        const result = db.prepare(`
+            INSERT INTO complaints (telegram_id, username, store_name, phone, message, status)
+            VALUES (?, ?, ?, ?, ?, 'NEW')
+        `).run(ctx.from.id, ctx.from.username || "", data.storeName, data.phone, data.message);
+
+        clearSession(ctx.from.id);
+        await ctx.reply(
+            `<b>✅ SHIKOYATINGIZ QABUL QILINDI</b>
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+🆔 <b>Murojaat:</b> #${result.lastInsertRowid}
+
+Murojaatingiz mas’ullarimizga yuborildi.
+
+Tez orada siz bilan bog‘lanamiz. 🤝`,
+            { parse_mode: "HTML", ...mainKeyboard() }
+        );
+
+        await sendToAdmins(
+            `<b>🚨 YANGI SHIKOYAT</b>
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+🆔 <b>Murojaat:</b> #${result.lastInsertRowid}
+
+👤 <b>Foydalanuvchi:</b> @${escapeHtml(ctx.from.username || "yo‘q")}
+🆔 <b>Telegram ID:</b> ${ctx.from.id}
+🏪 <b>Do‘kon:</b> ${escapeHtml(data.storeName)}
+📞 <b>Telefon:</b> ${escapeHtml(data.phone)}
+
+📝 <b>Shikoyat:</b>
+${escapeHtml(data.message)}`
+        );
+        return;
+    }
+
+    return null;
+}
+
+// ================================================================
+// 34. ADMIN ADD PRODUCT START
+// ================================================================
 
 bot.hears("➕ Yangi Tovar Qo‘shish", async (ctx) => {
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
+    if (!isAdmin(ctx.from.id)) return ctx.reply("❌ Sizda admin huquqi yo‘q.");
+    clearSession(ctx.from.id);
+    setSession(ctx.from.id, "ADMIN_PRODUCT_CATEGORY", {});
 
-    clearState(ctx);
-
-    const categories = db.prepare(`
-        SELECT *
-        FROM categories
-        WHERE is_active = 1
-        ORDER BY id ASC
-    `).all();
-
-    const buttons = categories.map((category) => [
-        Markup.button.callback(
-            `${category.emoji} ${category.name}`,
-            `admin_add_cat_${category.id}`
-        )
-    ]);
-
-    buttons.push([
-        Markup.button.callback(
-            "❌ Bekor qilish",
-            "admin_add_cancel"
-        )
-    ]);
-
-    setState(ctx, "ADMIN_PRODUCT_CATEGORY");
-
-    return ctx.reply(
-        `➕ YANGI TOVAR QO‘SHISH
+    await ctx.reply(
+        `<b>➕ YANGI TOVAR QO‘SHISH</b>
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
-📂 KATEGORIYA TANLANG`,
-        Markup.inlineKeyboard(buttons)
+📂 <b>KATEGORIYANI TANLANG:</b>`,
+        { parse_mode: "HTML", ...adminBackKeyboard() }
     );
+
+    await ctx.reply("📂 Kategoriya:", adminCategoryKeyboard());
 });
 
-// ======================================================
-// ADMIN CATEGORY
-// ======================================================
+// ================================================================
+// 35. ADMIN CATEGORY CALLBACK
+// ================================================================
 
-bot.action(/^admin_add_cat_(\d+)$/, async (ctx) => {
-    await safeAnswer(ctx);
+for (let i = 0; i < CATEGORIES.length; i++) {
+    bot.action(`admin_cat_${i}`, async (ctx) => {
+        if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery("❌ Ruxsat yo‘q.", { show_alert: true });
+        const state = getSession(ctx.from.id);
+        if (!state || state.state !== "ADMIN_PRODUCT_CATEGORY") return ctx.answerCbQuery("❌ Mahsulot qo‘shish sessiyasi topilmadi.");
 
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
+        state.data.category = CATEGORIES[i];
+        setSession(ctx.from.id, "ADMIN_PRODUCT_NAME", state.data);
 
-    const categoryId = Number(ctx.match[1]);
-    const category = getCategory(categoryId);
+        await ctx.answerCbQuery();
+        try { await ctx.editMessageReplyMarkup({ inline_keyboard: [] }); } catch {}
 
-    if (!category || !category.is_active) {
-        return ctx.reply("❌ Kategoriya topilmadi.");
-    }
+        await ctx.reply(
+            `<b>✍️ MAHSULOT NOMI</b>
 
-    setState(ctx, "ADMIN_PRODUCT_NAME", {
-        categoryId
+Mahsulot nomini kiriting:
+
+Masalan:
+Klassik Kostyum`,
+            { parse_mode: "HTML", ...adminBackKeyboard() }
+        );
     });
-
-    return ctx.reply(
-        `✍️ MAHSULOT NOMI
-
-Mahsulot nomini kiriting:`,
-        adminBackKeyboard()
-    );
-});
-
-// ======================================================
-// ADMIN PRODUCT FSM TEXT
-// ======================================================
-
-async function processAdminProductText(ctx, text) {
-    if (!adminOnly(ctx)) {
-        return false;
-    }
-
-    const state = getState(ctx);
-    const data = getStateData(ctx);
-
-    if (!state || !state.startsWith("ADMIN_PRODUCT_")) {
-        return false;
-    }
-
-    if (state === "ADMIN_PRODUCT_NAME") {
-        if (text.length < 2) {
-            await ctx.reply("⚠️ Mahsulot nomini to‘g‘ri kiriting.");
-            return true;
-        }
-
-        data.name = text;
-
-        setState(ctx, "ADMIN_PRODUCT_MODEL", data);
-
-        await ctx.reply(
-            `🏷 MODEL
-
-Model raqamini kiriting:`,
-            adminBackKeyboard()
-        );
-
-        return true;
-    }
-
-    if (state === "ADMIN_PRODUCT_MODEL") {
-        data.model = text;
-
-        setState(ctx, "ADMIN_PRODUCT_PRICE", data);
-
-        await ctx.reply(
-            `💰 NARX
-
-Optom narxini kiriting:`,
-            adminBackKeyboard()
-        );
-
-        return true;
-    }
-
-    if (state === "ADMIN_PRODUCT_PRICE") {
-        if (text.length < 1) {
-            await ctx.reply("⚠️ Narxni kiriting.");
-            return true;
-        }
-
-        data.price = text;
-
-        setState(ctx, "ADMIN_PRODUCT_AGE", data);
-
-        await ctx.reply(
-            `👦 YOSH
-
-Yosh oralig‘ini kiriting:
-
-Masalan:
-3–5 yosh
-6–8 yosh`,
-            adminBackKeyboard()
-        );
-
-        return true;
-    }
-
-    if (state === "ADMIN_PRODUCT_AGE") {
-        data.age = text;
-
-        setState(ctx, "ADMIN_PRODUCT_SIZES", data);
-
-        await ctx.reply(
-            `📏 RAZMER
-
-Razmerlarni kiriting:
-
-Masalan:
-28, 30, 32, 34`,
-            adminBackKeyboard()
-        );
-
-        return true;
-    }
-
-    if (state === "ADMIN_PRODUCT_SIZES") {
-        data.sizes = text;
-
-        setState(ctx, "ADMIN_PRODUCT_PHOTO", data);
-
-        await ctx.reply(
-            `📸 MAHSULOT RASMI
-
-Mahsulot rasmini yuboring:
-
-Faqat rasm yuboring.`,
-            adminBackKeyboard()
-        );
-
-        return true;
-    }
-
-    if (state === "ADMIN_PRODUCT_DESCRIPTION") {
-        data.description = text;
-
-        return sendAdminProductPreview(ctx);
-    }
-
-    return false;
 }
 
-// ======================================================
-// ADMIN PHOTO
-// ======================================================
+// ================================================================
+// 36. PRODUCT PREVIEW AND SAVE KEYBOARD
+// ================================================================
+
+function productPreview(data) {
+    return `<b>✨ A-FARID STYLE TURKEY</b>
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+👔 <b>Mahsulot:</b> ${escapeHtml(data.name)}
+🏷 <b>Model:</b> ${escapeHtml(data.model)}
+💰 <b>Optom narxi:</b> ${escapeHtml(data.price)}
+👦 <b>Yosh:</b> ${escapeHtml(data.age)}
+📏 <b>Razmer:</b> ${escapeHtml(data.sizes)}
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+📝 <b>Tavsif:</b>
+${escapeHtml(data.description || "Tavsif kiritilmagan")}
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+📂 <b>Kategoriya:</b>
+${escapeHtml(data.category)}
+
+━━━━━━━━━━━━━━━━━━━━━━`;
+}
+
+function saveProductKeyboard() {
+    return Markup.inlineKeyboard([
+        [Markup.button.callback("✅ SAQLASH", "admin_save_product")],
+        [Markup.button.callback("✏️ O‘ZGARTIRISH", "admin_edit_product")],
+        [Markup.button.callback("❌ BEKOR QILISH", "admin_cancel_product")]
+    ]);
+}
+
+// ================================================================
+// 37. ADMIN PHOTO
+// ================================================================
 
 bot.on("photo", async (ctx, next) => {
-    const state = getState(ctx);
+    if (!isAdmin(ctx.from.id)) return next();
 
-    if (state !== "ADMIN_PRODUCT_PHOTO") {
-        return next();
-    }
-
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
+    const state = getSession(ctx.from.id);
+    if (!state || state.state !== "ADMIN_PRODUCT_PHOTO") return next();
 
     const photos = ctx.message.photo;
+    if (!photos || !photos.length) return ctx.reply("❌ Rasm olinmadi. Qaytadan yuboring.", adminBackKeyboard());
 
-    if (!photos || photos.length === 0) {
-        return ctx.reply("❌ Rasm olinmadi.");
-    }
+    const photo = photos[photos.length - 1];
+    state.data.photo_id = photo.file_id;
+    setSession(ctx.from.id, "ADMIN_PRODUCT_DESCRIPTION", state.data);
 
-    const largestPhoto = photos[photos.length - 1];
+    await ctx.reply(
+        `<b>📝 TAVSIF</b>
 
-    const data = getStateData(ctx);
+Mahsulot haqida qisqacha ma’lumot kiriting:
 
-    data.photoFileId = largestPhoto.file_id;
-
-    setState(ctx, "ADMIN_PRODUCT_DESCRIPTION", data);
-
-    return ctx.reply(
-        `📝 TAVSIF
-
-Mahsulot haqida ma’lumot kiriting:`,
-        adminBackKeyboard()
+Masalan:
+Premium sifatli klassik kostyum.
+Zamonaviy bichim va qulay mato.`,
+        { parse_mode: "HTML", ...adminBackKeyboard() }
     );
 });
 
-// ======================================================
-// ADMIN PRODUCT PREVIEW
-// ======================================================
+// ================================================================
+// 38. ADMIN PRODUCT TEXT STATES
+// ================================================================
 
-async function sendAdminProductPreview(ctx) {
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
+function handleAdminProductText(ctx, state, text) {
+    if (!isAdmin(ctx.from.id)) return null;
+    const data = state.data;
+
+    if (state.state === "ADMIN_PRODUCT_NAME") {
+        if (text.length < 2) return ctx.reply("❌ Mahsulot nomini kiriting.", adminBackKeyboard());
+        data.name = text;
+        setSession(ctx.from.id, "ADMIN_PRODUCT_MODEL", data);
+        return ctx.reply(`<b>🏷 MODEL</b>\n\nModel raqamini kiriting:`, { parse_mode: "HTML", ...adminBackKeyboard() });
     }
 
-    const data = getStateData(ctx);
-
-    const category = getCategory(data.categoryId);
-
-    const text = `✨ A-FARID STYLE TURKEY
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-👔 Mahsulot: ${data.name}
-🏷 Model: ${data.model || "—"}
-👦 Yosh: ${data.age || "—"}
-📏 Razmer: ${data.sizes || "—"}
-💰 Optom narxi: ${data.price || "—"}
-
-📝 Tavsif:
-${data.description || "—"}
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-📂 Kategoriya:
-${category ? category.emoji + " " + category.name : "—"}
-
-Saqlaysizmi?`;
-
-    setState(ctx, "ADMIN_PRODUCT_PREVIEW", data);
-
-    if (data.photoFileId) {
-        try {
-            return await ctx.replyWithPhoto(
-                data.photoFileId,
-                {
-                    caption: text,
-                    ...Markup.inlineKeyboard([
-                        [
-                            Markup.button.callback(
-                                "✅ SAQLASH",
-                                "admin_product_save"
-                            )
-                        ],
-                        [
-                            Markup.button.callback(
-                                "✏️ O‘ZGARTIRISH",
-                                "admin_product_edit"
-                            )
-                        ],
-                        [
-                            Markup.button.callback(
-                                "❌ BEKOR QILISH",
-                                "admin_add_cancel"
-                            )
-                        ]
-                    ])
-                }
-            );
-        } catch (_) {}
+    if (state.state === "ADMIN_PRODUCT_MODEL") {
+        if (text.length < 1) return ctx.reply("❌ Model raqamini kiriting.", adminBackKeyboard());
+        data.model = text;
+        setSession(ctx.from.id, "ADMIN_PRODUCT_PRICE", data);
+        return ctx.reply(`<b>💰 NARX</b>\n\nOptom narxini kiriting:\n\nMasalan:\n250 000 so‘m\n$25`, { parse_mode: "HTML", ...adminBackKeyboard() });
     }
 
-    return ctx.reply(
-        text,
-        Markup.inlineKeyboard([
-            [
-                Markup.button.callback(
-                    "✅ SAQLASH",
-                    "admin_product_save"
-                )
-            ],
-            [
-                Markup.button.callback(
-                    "✏️ O‘ZGARTIRISH",
-                    "admin_product_edit"
-                )
-            ],
-            [
-                Markup.button.callback(
-                    "❌ BEKOR QILISH",
-                    "admin_add_cancel"
-                )
-            ]
-        ])
-    );
+    if (state.state === "ADMIN_PRODUCT_PRICE") {
+        if (text.length < 1) return ctx.reply("❌ Narxni kiriting.", adminBackKeyboard());
+        data.price = text;
+        setSession(ctx.from.id, "ADMIN_PRODUCT_AGE", data);
+        return ctx.reply(`<b>👦 YOSH</b>\n\nYosh oralig‘ini kiriting:\n\nMasalan:\n3–5 yosh\n6–8 yosh`, { parse_mode: "HTML", ...adminBackKeyboard() });
+    }
+
+    if (state.state === "ADMIN_PRODUCT_AGE") {
+        if (text.length < 1) return ctx.reply("❌ Yosh oralig‘ini kiriting.", adminBackKeyboard());
+        data.age = text;
+        setSession(ctx.from.id, "ADMIN_PRODUCT_SIZES", data);
+        return ctx.reply(`<b>📏 RAZMER</b>\n\nRazmerlarni kiriting:\n\nMasalan:\n28, 30, 32, 34`, { parse_mode: "HTML", ...adminBackKeyboard() });
+    }
+
+    if (state.state === "ADMIN_PRODUCT_SIZES") {
+        if (text.length < 1) return ctx.reply("❌ Razmerlarni kiriting.", adminBackKeyboard());
+        data.sizes = text;
+        setSession(ctx.from.id, "ADMIN_PRODUCT_PHOTO", data);
+        return ctx.reply(`<b>📸 MAHSULOT RASMI</b>\n\nMahsulot rasmini yuboring:\n\n⚠️ Rasmni Telegramga oddiy <b>photo</b> sifatida yuboring.`, { parse_mode: "HTML", ...adminBackKeyboard() });
+    }
+
+    if (state.state === "ADMIN_PRODUCT_DESCRIPTION") {
+        if (text.length < 1) return ctx.reply("❌ Tavsif kiriting.", adminBackKeyboard());
+        data.description = text;
+        setSession(ctx.from.id, "ADMIN_PRODUCT_PREVIEW", data);
+
+        const preview = productPreview(data);
+
+        if (data.photo_id) {
+            return ctx.replyWithPhoto(data.photo_id, { caption: preview, parse_mode: "HTML", ...saveProductKeyboard() });
+        }
+        return ctx.reply(preview, { parse_mode: "HTML", ...saveProductKeyboard() });
+    }
+
+    return null;
 }
 
-// ======================================================
-// ADMIN SAVE PRODUCT
-// ======================================================
+// ================================================================
+// 39. ADMIN SAVE PRODUCT
+// ================================================================
 
-bot.action("admin_product_save", async (ctx) => {
-    await safeAnswer(ctx);
+bot.action("admin_save_product", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery("❌ Ruxsat yo‘q.", { show_alert: true });
+    const state = getSession(ctx.from.id);
+    if (!state || state.state !== "ADMIN_PRODUCT_PREVIEW") return ctx.answerCbQuery("❌ Mahsulot ma’lumotlari topilmadi.", { show_alert: true });
 
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
+    const data = state.data;
 
-    const state = getState(ctx);
+    try {
+        const result = db.prepare(`
+            INSERT INTO products (category, name, model, price, age, sizes, photo_id, description, is_active)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+        `).run(data.category, data.name, data.model, data.price, data.age, data.sizes, data.photo_id || "", data.description || "");
 
-    if (state !== "ADMIN_PRODUCT_PREVIEW") {
-        return ctx.reply("❌ Mahsulot saqlash sessiyasi topilmadi.");
-    }
+        clearSession(ctx.from.id);
+        await ctx.answerCbQuery("✅ Mahsulot saqlandi!");
+        try { await ctx.editMessageReplyMarkup({ inline_keyboard: [] }); } catch {}
 
-    const data = getStateData(ctx);
-
-    if (!data.categoryId || !data.name) {
-        return ctx.reply(
-            "❌ Mahsulot ma’lumotlari to‘liq emas."
-        );
-    }
-
-    const result = db.prepare(`
-        INSERT INTO products
-        (
-            category_id,
-            name,
-            model,
-            price,
-            age,
-            sizes,
-            photo_file_id,
-            description,
-            is_active
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
-    `).run(
-        data.categoryId,
-        data.name,
-        data.model || "",
-        data.price || "",
-        data.age || "",
-        data.sizes || "",
-        data.photoFileId || "",
-        data.description || ""
-    );
-
-    const productId = result.lastInsertRowid;
-
-    clearState(ctx);
-
-    return ctx.reply(
-        `✅ MAHSULOT MUVAFFAQIYATLI SAQLANDI
+        await ctx.reply(
+            `<b>✅ MAHSULOT MUVAFFAQIYATLI SAQLANDI</b>
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
-🆔 ID: ${productId}
-👔 Nomi: ${data.name}
-🏷 Model: ${data.model || "—"}
+🆔 <b>ID:</b> ${result.lastInsertRowid}
 
-━━━━━━━━━━━━━━━━━━━━━━`,
-        adminKeyboard()
-    );
-});
+👔 <b>Nomi:</b> ${escapeHtml(data.name)}
+🏷 <b>Model:</b> ${escapeHtml(data.model)}
+💰 <b>Narxi:</b> ${escapeHtml(data.price)}
+👦 <b>Yosh:</b> ${escapeHtml(data.age)}
+📏 <b>Razmer:</b> ${escapeHtml(data.sizes)}
 
-// ======================================================
-// ADMIN PRODUCT EDIT START
-// ======================================================
+━━━━━━━━━━━━━━━━━━━━━━
 
-bot.action("admin_product_edit", async (ctx) => {
-    await safeAnswer(ctx);
-
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
+📂 <b>Kategoriya:</b>
+${escapeHtml(data.category)}`,
+            { parse_mode: "HTML", ...adminKeyboard() }
+        );
+    } catch (error) {
+        console.error("PRODUCT SAVE ERROR:", error);
+        return ctx.answerCbQuery("❌ Saqlashda xatolik.", { show_alert: true });
     }
-
-    const data = getStateData(ctx);
-
-    setState(ctx, "ADMIN_PRODUCT_NAME", data);
-
-    return ctx.reply(
-        `✏️ MAHSULOTNI TAHRIRLASH
-
-Yangi mahsulot nomini kiriting:`,
-        adminBackKeyboard()
-    );
 });
 
-// ======================================================
-// ADMIN ADD CANCEL
-// ======================================================
+// ================================================================
+// 40. ADMIN EDIT PRODUCT
+// ================================================================
 
-bot.action("admin_add_cancel", async (ctx) => {
-    await safeAnswer(ctx);
+bot.action("admin_edit_product", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery("❌ Ruxsat yo‘q.", { show_alert: true });
+    const state = getSession(ctx.from.id);
+    if (!state || state.state !== "ADMIN_PRODUCT_PREVIEW") return ctx.answerCbQuery("❌ Sessiya topilmadi.");
 
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
-
-    clearState(ctx);
-
-    return ctx.reply(
-        `❌ Mahsulot qo‘shish bekor qilindi.
-
-⚙️ ADMIN PANEL`,
-        adminKeyboard()
-    );
+    await ctx.answerCbQuery();
+    setSession(ctx.from.id, "ADMIN_PRODUCT_NAME", state.data);
+    await ctx.reply(`<b>✏️ MAHSULOTNI O‘ZGARTIRISH</b>\n\nYangi mahsulot nomini kiriting:`, { parse_mode: "HTML", ...adminBackKeyboard() });
 });
 
-// ======================================================
-// ADMIN PRODUCTS
-// ======================================================
+// ================================================================
+// 41. ADMIN CANCEL PRODUCT
+// ================================================================
+
+bot.action("admin_cancel_product", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery("❌ Ruxsat yo‘q.");
+    clearSession(ctx.from.id);
+    await ctx.answerCbQuery("Bekor qilindi.");
+    try { await ctx.editMessageReplyMarkup({ inline_keyboard: [] }); } catch {}
+    return ctx.reply("❌ Mahsulot qo‘shish bekor qilindi.", adminKeyboard());
+});
+
+// ================================================================
+// 42. ADMIN PRODUCTS MANAGEMENT
+// ================================================================
 
 bot.hears("🛍 Tovarlarni Boshqarish", async (ctx) => {
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
+    if (!isAdmin(ctx.from.id)) return ctx.reply("❌ Sizda admin huquqi yo‘q.");
+    clearSession(ctx.from.id);
 
-    clearState(ctx);
+    const products = db.prepare(`SELECT * FROM products ORDER BY id DESC LIMIT 50`).all();
 
-    const products = db.prepare(`
-        SELECT
-            p.*,
-            c.name AS category_name,
-            c.emoji AS category_emoji
-        FROM products p
-        JOIN categories c ON c.id = p.category_id
-        ORDER BY p.id DESC
-    `).all();
-
-    if (products.length === 0) {
+    if (!products.length) {
         return ctx.reply(
-            `🛍 TOVARLARNI BOSHQARISH
+            `<b>🛍 TOVARLARNI BOSHQARISH</b>
 
-📭 Hozircha mahsulot mavjud emas.
+━━━━━━━━━━━━━━━━━━━━━━
 
-➕ Yangi tovar qo‘shishingiz mumkin.`,
-            adminBackKeyboard()
+Hozircha mahsulotlar mavjud emas.
+
+➕ Yangi mahsulot qo‘shing.`,
+            { parse_mode: "HTML", ...adminKeyboard() }
         );
     }
 
-    for (const product of products.slice(0, 50)) {
-        const status = product.is_active
-            ? "🟢 Aktiv"
-            : "🔴 Deaktiv";
+    await ctx.reply(
+        `<b>🛍 TOVARLARNI BOSHQARISH</b>
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+Jami ko‘rsatilayotgan mahsulotlar: ${products.length}`,
+        { parse_mode: "HTML", ...adminKeyboard() }
+    );
+
+    for (const product of products) {
+        const status = product.is_active ? "🟢 AKTIV" : "🔴 DEAKTIV";
 
         await ctx.reply(
-            `🛍 MAHSULOT #${product.id}
+            `<b>🛍 #${product.id}</b>
 
-👔 ${product.name}
-🏷 Model: ${product.model || "—"}
-📂 ${product.category_emoji} ${product.category_name}
-💰 ${product.price || "—"}
+👔 ${escapeHtml(product.name)}
+🏷 Model: ${escapeHtml(product.model)}
+📂 ${escapeHtml(product.category)}
+💰 ${escapeHtml(product.price)}
 📊 ${status}`,
-            Markup.inlineKeyboard([
-                [
-                    Markup.button.callback(
-                        "✏️ Tahrirlash",
-                        `admin_edit_product_${product.id}`
-                    )
-                ],
-                [
-                    Markup.button.callback(
-                        "🗑 O‘chirish",
-                        `admin_delete_product_${product.id}`
-                    )
-                ],
-                [
-                    Markup.button.callback(
-                        product.is_active
-                            ? "🔴 Deaktiv qilish"
-                            : "🟢 Aktiv qilish",
-                        `admin_toggle_product_${product.id}`
-                    )
-                ]
-            ])
+            { parse_mode: "HTML", ...Markup.inlineKeyboard([
+                [Markup.button.callback("👁 Ko‘rish", `admin_product_view_${product.id}`)],
+                [Markup.button.callback("🟢/🔴 Aktiv", `admin_product_toggle_${product.id}`), Markup.button.callback("🗑 O‘chirish", `admin_product_delete_${product.id}`)]
+            ]) }
         );
     }
-
-    return ctx.reply(
-        "⚙️ Admin panel:",
-        adminBackKeyboard()
-    );
 });
 
-// ======================================================
-// ADMIN TOGGLE PRODUCT
-// ======================================================
+// ================================================================
+// 43. ADMIN PRODUCT VIEW
+// ================================================================
 
-bot.action(/^admin_toggle_product_(\d+)$/, async (ctx) => {
-    await safeAnswer(ctx);
+bot.action(/^admin_product_view_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery("❌ Ruxsat yo‘q.", { show_alert: true });
+    const product = db.prepare(`SELECT * FROM products WHERE id = ?`).get(Number(ctx.match[1]));
+    if (!product) return ctx.answerCbQuery("❌ Mahsulot topilmadi.", { show_alert: true });
 
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
+    await ctx.answerCbQuery();
+    const text = productText(product);
+
+    if (product.photo_id) {
+        try { return ctx.replyWithPhoto(product.photo_id, { caption: text, parse_mode: "HTML", ...adminBackKeyboard() }); } catch {}
     }
+    return ctx.reply(text, { parse_mode: "HTML", ...adminBackKeyboard() });
+});
 
-    const id = Number(ctx.match[1]);
+// ================================================================
+// 44. TOGGLE PRODUCT
+// ================================================================
 
-    const product = db.prepare(
-        "SELECT * FROM products WHERE id = ?"
-    ).get(id);
-
-    if (!product) {
-        return ctx.reply("❌ Mahsulot topilmadi.");
-    }
+bot.action(/^admin_product_toggle_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery("❌ Ruxsat yo‘q.", { show_alert: true });
+    const productId = Number(ctx.match[1]);
+    const product = db.prepare(`SELECT * FROM products WHERE id = ?`).get(productId);
+    if (!product) return ctx.answerCbQuery("Mahsulot topilmadi.");
 
     const newStatus = product.is_active ? 0 : 1;
+    db.prepare(`UPDATE products SET is_active = ? WHERE id = ?`).run(newStatus, productId);
 
-    db.prepare(`
-        UPDATE products
-        SET is_active = ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-    `).run(newStatus, id);
+    await ctx.answerCbQuery(newStatus ? "🟢 Aktiv qilindi" : "🔴 Deaktiv qilindi");
+    await ctx.reply(`🛍 Mahsulot #${productId}\n\n📊 Yangi status:\n${newStatus ? "🟢 AKTIV" : "🔴 DEAKTIV"}`, adminKeyboard());
+});
 
-    return ctx.reply(
-        newStatus
-            ? `🟢 Mahsulot #${id} aktivlashtirildi.`
-            : `🔴 Mahsulot #${id} deaktiv qilindi.`
+// ================================================================
+// 45. DELETE PRODUCT
+// ================================================================
+
+bot.action(/^admin_product_delete_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery("❌ Ruxsat yo‘q.", { show_alert: true });
+    const productId = Number(ctx.match[1]);
+    const product = db.prepare(`SELECT * FROM products WHERE id = ?`).get(productId);
+    if (!product) return ctx.answerCbQuery("Mahsulot topilmadi.");
+
+    await ctx.answerCbQuery();
+    await ctx.reply(
+        `<b>⚠️ MAHSULOTNI O‘CHIRISH</b>
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+🆔 ID: ${product.id}
+👔 ${escapeHtml(product.name)}
+
+Mahsulotni o‘chirishni tasdiqlaysizmi?`,
+        { parse_mode: "HTML", ...Markup.inlineKeyboard([
+            [Markup.button.callback("🗑 HA, O‘CHIRISH", `admin_product_delete_confirm_${productId}`)],
+            [Markup.button.callback("❌ YO‘Q", "admin_product_delete_cancel")]
+        ]) }
     );
 });
 
-// ======================================================
-// ADMIN DELETE PRODUCT
-// ======================================================
+bot.action(/^admin_product_delete_confirm_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery("❌ Ruxsat yo‘q.", { show_alert: true });
+    const productId = Number(ctx.match[1]);
+    const result = db.prepare(`DELETE FROM products WHERE id = ?`).run(productId);
 
-bot.action(/^admin_delete_product_(\d+)$/, async (ctx) => {
-    await safeAnswer(ctx);
+    await ctx.answerCbQuery(result.changes ? "🗑 O‘chirildi" : "Mahsulot topilmadi.");
+    try { await ctx.editMessageReplyMarkup({ inline_keyboard: [] }); } catch {}
 
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
-
-    const id = Number(ctx.match[1]);
-
-    const product = getProduct(id);
-
-    if (!product) {
-        return ctx.reply("❌ Mahsulot topilmadi.");
-    }
-
-    return ctx.reply(
-        `⚠️ MAHSULOTNI O‘CHIRISH
-
-🆔 ID: ${id}
-👔 ${product.name}
-
-Haqiqatan o‘chirmoqchimisiz?`,
-        Markup.inlineKeyboard([
-            [
-                Markup.button.callback(
-                    "🗑 HA, O‘CHIRISH",
-                    `admin_confirm_delete_${id}`
-                )
-            ],
-            [
-                Markup.button.callback(
-                    "❌ Yo‘q",
-                    "admin_delete_cancel"
-                )
-            ]
-        ])
-    );
+    await ctx.reply(result.changes ? `✅ Mahsulot #${productId} o‘chirildi.` : `❌ Mahsulot #${productId} topilmadi.`, adminKeyboard());
 });
 
-bot.action(/^admin_confirm_delete_(\d+)$/, async (ctx) => {
-    await safeAnswer(ctx);
-
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
-
-    const id = Number(ctx.match[1]);
-
-    db.prepare(
-        "DELETE FROM products WHERE id = ?"
-    ).run(id);
-
-    return ctx.reply(
-        `✅ Mahsulot #${id} o‘chirildi.`
-    );
+bot.action("admin_product_delete_cancel", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery("❌ Ruxsat yo‘q.");
+    await ctx.answerCbQuery("Bekor qilindi.");
+    try { await ctx.editMessageReplyMarkup({ inline_keyboard: [] }); } catch {}
 });
 
-bot.action("admin_delete_cancel", async (ctx) => {
-    await safeAnswer(ctx);
-
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
-
-    return ctx.reply("❌ O‘chirish bekor qilindi.");
-});
-
-// ======================================================
-// ADMIN EDIT PRODUCT
-// ======================================================
-
-bot.action(/^admin_edit_product_(\d+)$/, async (ctx) => {
-    await safeAnswer(ctx);
-
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
-
-    const id = Number(ctx.match[1]);
-
-    const product = getProduct(id);
-
-    if (!product) {
-        return ctx.reply("❌ Mahsulot topilmadi.");
-    }
-
-    setState(ctx, "ADMIN_EDIT_PRODUCT_NAME", {
-        productId: id
-    });
-
-    return ctx.reply(
-        `✏️ MAHSULOT TAHRIRLASH
-
-🆔 ID: ${id}
-👔 Hozirgi nom: ${product.name}
-
-Yangi nomni kiriting:`,
-        adminBackKeyboard()
-    );
-});
-
-// ======================================================
-// ADMIN CATEGORIES
-// ======================================================
+// ================================================================
+// 46. ADMIN CATEGORIES
+// ================================================================
 
 bot.hears("📂 Kategoriyalar", async (ctx) => {
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
+    if (!isAdmin(ctx.from.id)) return ctx.reply("❌ Sizda admin huquqi yo‘q.");
+
+    let text = `<b>📂 KATEGORIYALAR</b>\n\n━━━━━━━━━━━━━━━━━━━━━━\n\n`;
+    for (let i = 0; i < CATEGORIES.length; i++) {
+        const count = db.prepare(`SELECT COUNT(*) AS count FROM products WHERE category = ?`).get(CATEGORIES[i]).count;
+        text += `${i + 1}. ${CATEGORIES[i]}\n   🛍 Mahsulotlar: ${count}\n\n`;
     }
-
-    clearState(ctx);
-
-    const categories = db.prepare(`
-        SELECT
-            c.*,
-            COUNT(p.id) AS product_count
-        FROM categories c
-        LEFT JOIN products p
-            ON p.category_id = c.id
-        GROUP BY c.id
-        ORDER BY c.id ASC
-    `).all();
-
-    let text = `📂 KATEGORIYALAR
-
-━━━━━━━━━━━━━━━━━━━━━━
-`;
-
-    for (const category of categories) {
-        text += `
-${category.emoji} ${category.name}
-🆔 ID: ${category.id}
-🛍 Mahsulotlar: ${category.product_count}
-📊 ${category.is_active ? "🟢 Aktiv" : "🔴 Deaktiv"}
-
-`;
-    }
-
-    return ctx.reply(
-        text,
-        adminBackKeyboard()
-    );
+    await ctx.reply(text, { parse_mode: "HTML", ...adminKeyboard() });
 });
 
-// ======================================================
-// ADMIN ORDERS
-// ======================================================
+// ================================================================
+// 47. ADMIN USERS
+// ================================================================
+
+function adminUserButtons(userId) {
+    return Markup.inlineKeyboard([
+        [Markup.button.callback("🚫 BLOCK", `admin_block_${userId}`), Markup.button.callback("🔓 BLOKDAN CHIQARISH", `admin_unblock_${userId}`)]
+    ]);
+}
+
+function usersPagination(page, totalPages) {
+    const buttons = [];
+    if (page > 1) buttons.push(Markup.button.callback("⬅️ Oldingi", `admin_users_page_${page - 1}`));
+    buttons.push(Markup.button.callback(`${page} / ${totalPages}`, "admin_noop"));
+    if (page < totalPages) buttons.push(Markup.button.callback("➡️ Keyingi", `admin_users_page_${page + 1}`));
+    return Markup.inlineKeyboard([buttons]);
+}
+
+async function showUsersPage(ctx, page = 1) {
+    const perPage = 10;
+    const total = db.prepare(`SELECT COUNT(*) AS count FROM users`).get().count;
+    const totalPages = Math.max(1, Math.ceil(total / perPage));
+
+    if (page < 1) page = 1;
+    if (page > totalPages) page = totalPages;
+
+    const users = db.prepare(`SELECT * FROM users ORDER BY id DESC LIMIT ? OFFSET ?`).all(perPage, (page - 1) * perPage);
+
+    if (!users.length) return ctx.reply("👥 Hozircha foydalanuvchilar mavjud emas.", adminKeyboard());
+
+    for (const user of users) {
+        const status = user.is_blocked ? "🚫 BLOKLANGAN" : "🟢 FAOL";
+        await ctx.reply(
+            `<b>👤 FOYDALANUVCHI</b>
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+👤 <b>Ism:</b> ${escapeHtml(user.first_name || "Noma'lum")}
+🔗 <b>Username:</b> @${escapeHtml(user.username || "yo‘q")}
+🆔 <b>Telegram ID:</b> ${user.telegram_id}
+📞 <b>Telefon:</b> ${escapeHtml(user.phone || "Yo‘q")}
+🕐 <b>Ro‘yxatdan o‘tgan:</b> ${escapeHtml(user.created_at)}
+📊 <b>Status:</b> ${status}`,
+            { parse_mode: "HTML", ...adminUserButtons(user.telegram_id) }
+        );
+    }
+
+    await ctx.reply(`📄 <b>Sahifa:</b> ${page} / ${totalPages}`, { parse_mode: "HTML", ...usersPagination(page, totalPages) });
+}
+
+bot.hears("👥 Foydalanuvchilar", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.reply("❌ Sizda admin huquqi yo‘q.");
+    clearSession(ctx.from.id);
+    return showUsersPage(ctx, 1);
+});
+
+bot.action(/^admin_users_page_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery("❌ Ruxsat yo‘q.", { show_alert: true });
+    await ctx.answerCbQuery();
+    return showUsersPage(ctx, Number(ctx.match[1]));
+});
+
+bot.action("admin_noop", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery("❌ Ruxsat yo‘q.");
+    return ctx.answerCbQuery();
+});
+
+// ================================================================
+// 48. BLOCK & UNBLOCK
+// ================================================================
+
+bot.action(/^admin_block_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery("❌ Ruxsat yo‘q.", { show_alert: true });
+    const targetId = Number(ctx.match[1]);
+    if (isAdmin(targetId)) return ctx.answerCbQuery("❌ Adminni bloklab bo‘lmaydi!", { show_alert: true });
+
+    const result = db.prepare(`UPDATE users SET is_blocked = 1 WHERE telegram_id = ?`).run(targetId);
+    await ctx.answerCbQuery(result.changes ? "🚫 Foydalanuvchi bloklandi." : "Foydalanuvchi topilmadi.");
+    if (result.changes) {
+        try { await bot.telegram.sendMessage(targetId, `<b>🚫 SIZ BLOKLANGANSIZ</b>\n\n━━━━━━━━━━━━━━━━━━━━━━\n\nBotdan foydalanish imkoniyati cheklangan.\n\nAdministrator bilan bog‘laning.`, { parse_mode: "HTML" }); } catch {}
+    }
+    await ctx.reply(result.changes ? `🚫 Foydalanuvchi ${targetId} bloklandi.` : `❌ Foydalanuvchi ${targetId} topilmadi.`, adminKeyboard());
+});
+
+bot.action(/^admin_unblock_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery("❌ Ruxsat yo‘q.", { show_alert: true });
+    const targetId = Number(ctx.match[1]);
+    const result = db.prepare(`UPDATE users SET is_blocked = 0 WHERE telegram_id = ?`).run(targetId);
+    await ctx.answerCbQuery(result.changes ? "🔓 Blokdan chiqarildi." : "Foydalanuvchi topilmadi.");
+    if (result.changes) {
+        try { await bot.telegram.sendMessage(targetId, `<b>🔓 BLOKDAN CHIQARILDINGIZ</b>\n\nBotdan foydalanishingiz mumkin.\n\n✨ A-FARID STYLE TURKEY`, { parse_mode: "HTML" }); } catch {}
+    }
+    await ctx.reply(result.changes ? `🔓 Foydalanuvchi ${targetId} blokdan chiqarildi.` : `❌ Foydalanuvchi ${targetId} topilmadi.`, adminKeyboard());
+});
+
+// ================================================================
+// 49. BLOCKED USERS
+// ================================================================
+
+bot.hears("🚫 Bloklanganlar", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.reply("❌ Sizda admin huquqi yo‘q.");
+    const users = db.prepare(`SELECT * FROM users WHERE is_blocked = 1 ORDER BY id DESC`).all();
+    if (!users.length) return ctx.reply(`<b>🚫 BLOKLANGANLAR</b>\n\n━━━━━━━━━━━━━━━━━━━━━━\n\nHozircha bloklangan foydalanuvchilar yo‘q.`, { parse_mode: "HTML", ...adminKeyboard() });
+
+    await ctx.reply(`<b>🚫 BLOKLANGANLAR</b>\n\n━━━━━━━━━━━━━━━━━━━━━━\n\nJami: ${users.length}`, { parse_mode: "HTML", ...adminKeyboard() });
+    for (const user of users) {
+        await ctx.reply(`🚫 <b>${escapeHtml(user.first_name || "Noma'lum")}</b>\n\n🆔 ID: ${user.telegram_id}\n🔗 @${escapeHtml(user.username || "yo‘q")}\n📞 ${escapeHtml(user.phone || "Yo‘q")}`, { parse_mode: "HTML", ...Markup.inlineKeyboard([
+            [Markup.button.callback("🔓 BLOKDAN CHIQARISH", `admin_unblock_${user.telegram_id}`)]
+        ]) });
+    }
+});
+
+// ================================================================
+// 50. ADMIN ORDERS
+// ================================================================
 
 bot.hears("📦 Zakazlar", async (ctx) => {
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
+    if (!isAdmin(ctx.from.id)) return ctx.reply("❌ Sizda admin huquqi yo‘q.");
+    clearSession(ctx.from.id);
 
-    clearState(ctx);
+    const orders = db.prepare(`SELECT orders.*, users.first_name, users.username, products.name AS product_name, products.model AS product_model FROM orders LEFT JOIN users ON users.telegram_id = orders.telegram_id LEFT JOIN products ON products.id = orders.product_id ORDER BY orders.id DESC LIMIT 50`).all();
 
-    const orders = db.prepare(`
-        SELECT
-            o.*,
-            p.name AS product_name,
-            p.model,
-            u.telegram_id
-        FROM orders o
-        JOIN products p ON p.id = o.product_id
-        JOIN users u ON u.id = o.user_id
-        ORDER BY o.id DESC
-        LIMIT 50
-    `).all();
+    if (!orders.length) return ctx.reply(`<b>📦 ZAKAZLAR</b>\n\n━━━━━━━━━━━━━━━━━━━━━━\n\nHozircha zakazlar mavjud emas.`, { parse_mode: "HTML", ...adminKeyboard() });
 
-    if (orders.length === 0) {
-        return ctx.reply(
-            `📦 ZAKAZLAR
-
-📭 Hozircha zakaz mavjud emas.`,
-            adminBackKeyboard()
-        );
-    }
+    await ctx.reply(`<b>📦 ADMIN ZAKAZLARI</b>\n\n━━━━━━━━━━━━━━━━━━━━━━\n\nOxirgi ${orders.length} ta zakaz ko‘rsatilmoqda.`, { parse_mode: "HTML", ...adminKeyboard() });
 
     for (const order of orders) {
-        await ctx.reply(
-            formatOrder(order),
-            Markup.inlineKeyboard([
-                [
-                    Markup.button.callback(
-                        "🔄 Ko‘rib chiqilmoqda",
-                        `order_status_${order.id}_processing`
-                    )
-                ],
-                [
-                    Markup.button.callback(
-                        "✅ Tasdiqlash",
-                        `order_status_${order.id}_confirmed`
-                    ),
-                    Markup.button.callback(
-                        "❌ Bekor qilish",
-                        `order_status_${order.id}_cancelled`
-                    )
-                ]
-            ])
-        );
+        await ctx.reply(`<b>🛒 ZAKAZ #${order.id}</b>\n\n━━━━━━━━━━━━━━━━━━━━━━\n\n👤 <b>Mijoz:</b> ${escapeHtml(order.first_name || "Noma'lum")}\n🔗 <b>Username:</b> @${escapeHtml(order.username || "yo‘q")}\n🆔 <b>Telegram ID:</b> ${order.telegram_id}\n📞 <b>Telefon:</b> ${escapeHtml(order.phone)}\n\n👔 <b>Mahsulot:</b> ${escapeHtml(order.product_name || "Mahsulot o‘chirilgan")}\n🏷 <b>Model:</b> ${escapeHtml(order.product_model || "-")}\n\n📦 <b>Miqdor:</b> ${order.quantity} dona\n📏 <b>Razmer:</b> ${escapeHtml(order.sizes)}\n📍 <b>Hudud:</b> ${escapeHtml(order.region)}\n📝 <b>Izoh:</b> ${escapeHtml(order.comment)}\n\n📊 <b>Status:</b> ${formatStatus(order.status)}\n🕐 <b>Sana:</b> ${escapeHtml(order.created_at)}`, { parse_mode: "HTML", ...Markup.inlineKeyboard([
+            [Markup.button.callback("🔄 Jarayonda", `admin_order_status_${order.id}_IN_PROGRESS`)],
+            [Markup.button.callback("✅ Tasdiqlash", `admin_order_status_${order.id}_CONFIRMED`), Markup.button.callback("❌ Bekor qilish", `admin_order_status_${order.id}_CANCELLED`)]
+        ]) });
     }
-
-    return ctx.reply(
-        "⚙️ Admin panel:",
-        adminBackKeyboard()
-    );
 });
 
-// ======================================================
-// ORDER STATUS
-// ======================================================
+// ================================================================
+// 51. ORDER STATUS
+// ================================================================
 
-bot.action(
-    /^order_status_(\d+)_(processing|confirmed|cancelled)$/,
-    async (ctx) => {
-        await safeAnswer(ctx);
+bot.action(/^admin_order_status_(\d+)_(IN_PROGRESS|CONFIRMED|CANCELLED)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery("❌ Ruxsat yo‘q.", { show_alert: true });
+    const orderId = Number(ctx.match[1]);
+    const status = ctx.match[2];
+    const order = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(orderId);
+    if (!order) return ctx.answerCbQuery("❌ Zakaz topilmadi.", { show_alert: true });
 
-        if (!adminOnly(ctx)) {
-            return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-        }
+    db.prepare(`UPDATE orders SET status = ? WHERE id = ?`).run(status, orderId);
+    await ctx.answerCbQuery("✅ Status yangilandi.");
+    await ctx.reply(`<b>📦 ZAKAZ #${orderId}</b>\n\n📊 Yangi status:\n${formatStatus(status)}`, { parse_mode: "HTML", ...adminKeyboard() });
 
-        const orderId = Number(ctx.match[1]);
-        const status = ctx.match[2];
+    let userMessage = "";
+    if (status === "IN_PROGRESS") userMessage = `🔄 Zakazingiz ko‘rib chiqilmoqda.`;
+    if (status === "CONFIRMED") userMessage = `✅ Zakazingiz tasdiqlandi!\n\nMenejerimiz tez orada siz bilan bog‘lanadi.`;
+    if (status === "CANCELLED") userMessage = `❌ Zakazingiz bekor qilindi.\n\nQo‘shimcha ma’lumot uchun menejer bilan bog‘lanishingiz mumkin.`;
 
-        const order = db.prepare(`
-            SELECT
-                o.*,
-                p.name AS product_name,
-                p.model,
-                u.telegram_id
-            FROM orders o
-            JOIN products p ON p.id = o.product_id
-            JOIN users u ON u.id = o.user_id
-            WHERE o.id = ?
-        `).get(orderId);
+    try { await bot.telegram.sendMessage(order.telegram_id, `<b>🛒 ZAKAZ #${orderId}</b>\n\n━━━━━━━━━━━━━━━━━━━━━━\n\n📊 <b>Status:</b>\n${userMessage}\n\n━━━━━━━━━━━━━━━━━━━━━━\n\n🤝 A-FARID STYLE TURKEY`, { parse_mode: "HTML" }); } catch {}
+});
 
-        if (!order) {
-            return ctx.reply("❌ Zakaz topilmadi.");
-        }
-
-        db.prepare(`
-            UPDATE orders
-            SET status = ?,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-        `).run(status, orderId);
-
-        const statusMessage = `📦 ZAKAZ #${orderId}
-
-Zakazingiz holati yangilandi:
-
-📊 ${statusText(status)}
-
-👔 ${order.product_name}
-🏷 Model: ${order.model || "—"}
-
-Rahmat. A-FARID STYLE TURKEY.`;
-
-        try {
-            await bot.telegram.sendMessage(
-                order.telegram_id,
-                statusMessage
-            );
-        } catch (error) {
-            console.error(
-                "Userga status yuborilmadi:",
-                error.message
-            );
-        }
-
-        return ctx.reply(
-            `✅ Zakaz #${orderId}
-
-Yangi status:
-${statusText(status)}`
-        );
-    }
-);
-
-// ======================================================
-// ADMIN COMPLAINTS
-// ======================================================
+// ================================================================
+// 52. ADMIN COMPLAINTS
+// ================================================================
 
 bot.hears("📝 Shikoyatlar", async (ctx) => {
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
-
-    clearState(ctx);
-
-    const complaints = db.prepare(`
-        SELECT
-            c.*,
-            u.telegram_id,
-            u.first_name,
-            u.last_name
-        FROM complaints c
-        JOIN users u ON u.id = c.user_id
-        ORDER BY c.id DESC
-        LIMIT 50
-    `).all();
-
-    if (complaints.length === 0) {
-        return ctx.reply(
-            `📝 SHIKOYATLAR
-
-📭 Hozircha shikoyatlar mavjud emas.`,
-            adminBackKeyboard()
-        );
-    }
+    if (!isAdmin(ctx.from.id)) return ctx.reply("❌ Sizda admin huquqi yo‘q.");
+    const complaints = db.prepare(`SELECT * FROM complaints ORDER BY id DESC LIMIT 50`).all();
+    if (!complaints.length) return ctx.reply(`<b>📝 SHIKOYATLAR</b>\n\n━━━━━━━━━━━━━━━━━━━━━━\n\nHozircha shikoyatlar mavjud emas.`, { parse_mode: "HTML", ...adminKeyboard() });
 
     for (const complaint of complaints) {
-        await ctx.reply(
-            `📝 SHIKOYAT #${complaint.id}
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-👤 Mijoz:
-${complaint.first_name || ""} ${complaint.last_name || ""}
-
-🆔 Telegram ID: ${complaint.telegram_id}
-📞 Telefon: ${complaint.phone || "—"}
-🏪 Do‘kon: ${complaint.store_name || "—"}
-
-📝 Shikoyat:
-${complaint.message}
-
-📊 Status: ${complaint.status}
-🕐 Sana: ${complaint.created_at}`,
-            adminBackKeyboard()
-        );
+        await ctx.reply(`<b>📝 MUROJAAT #${complaint.id}</b>\n\n━━━━━━━━━━━━━━━━━━━━━━\n\n👤 @${escapeHtml(complaint.username || "yo‘q")}\n🆔 Telegram ID: ${complaint.telegram_id}\n🏪 <b>Do‘kon:</b> ${escapeHtml(complaint.store_name)}\n📞 <b>Telefon:</b> ${escapeHtml(complaint.phone)}\n\n📝 <b>Shikoyat:</b>\n${escapeHtml(complaint.message)}\n\n📊 <b>Status:</b> ${formatStatus(complaint.status)}\n🕐 ${escapeHtml(complaint.created_at)}`, { parse_mode: "HTML", ...Markup.inlineKeyboard([
+            [Markup.button.callback("🔄 Ko‘rib chiqilmoqda", `admin_complaint_status_${complaint.id}_IN_PROGRESS`)],
+            [Markup.button.callback("✅ Hal qilindi", `admin_complaint_status_${complaint.id}_RESOLVED`)]
+        ]) });
     }
 });
 
-// ======================================================
-// STATISTICS
-// ======================================================
+bot.action(/^admin_complaint_status_(\d+)_(IN_PROGRESS|RESOLVED)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery("❌ Ruxsat yo‘q.", { show_alert: true });
+    const complaintId = Number(ctx.match[1]);
+    const status = ctx.match[2];
+    const complaint = db.prepare(`SELECT * FROM complaints WHERE id = ?`).get(complaintId);
+    if (!complaint) return ctx.answerCbQuery("❌ Murojaat topilmadi.", { show_alert: true });
+
+    db.prepare(`UPDATE complaints SET status = ? WHERE id = ?`).run(status, complaintId);
+    await ctx.answerCbQuery("✅ Status yangilandi.");
+    await ctx.reply(`📝 Murojaat #${complaintId}\n\n📊 Status:\n${formatStatus(status)}`, adminKeyboard());
+
+    try { await bot.telegram.sendMessage(complaint.telegram_id, `<b>📝 MUROJAAT #${complaintId}</b>\n\n📊 Status:\n${formatStatus(status)}`, { parse_mode: "HTML" }); } catch {}
+});
+
+// ================================================================
+// 53. STATISTICS
+// ================================================================
 
 bot.hears("📊 Statistika", async (ctx) => {
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
+    if (!isAdmin(ctx.from.id)) return ctx.reply("❌ Sizda admin huquqi yo‘q.");
 
-    clearState(ctx);
+    const totalUsers = db.prepare(`SELECT COUNT(*) AS count FROM users`).get().count;
+    const activeUsers = db.prepare(`SELECT COUNT(*) AS count FROM users WHERE is_blocked = 0`).get().count;
+    const blockedUsers = db.prepare(`SELECT COUNT(*) AS count FROM users WHERE is_blocked = 1`).get().count;
+    const totalProducts = db.prepare(`SELECT COUNT(*) AS count FROM products`).get().count;
+    const activeProducts = db.prepare(`SELECT COUNT(*) AS count FROM products WHERE is_active = 1`).get().count;
+    const totalOrders = db.prepare(`SELECT COUNT(*) AS count FROM orders`).get().count;
+    const newOrders = db.prepare(`SELECT COUNT(*) AS count FROM orders WHERE status = 'NEW'`).get().count;
+    const processingOrders = db.prepare(`SELECT COUNT(*) AS count FROM orders WHERE status = 'IN_PROGRESS'`).get().count;
+    const confirmedOrders = db.prepare(`SELECT COUNT(*) AS count FROM orders WHERE status = 'CONFIRMED'`).get().count;
+    const cancelledOrders = db.prepare(`SELECT COUNT(*) AS count FROM orders WHERE status = 'CANCELLED'`).get().count;
+    const totalComplaints = db.prepare(`SELECT COUNT(*) AS count FROM complaints`).get().count;
+    const newComplaints = db.prepare(`SELECT COUNT(*) AS count FROM complaints WHERE status = 'NEW'`).get().count;
 
-    const totalUsers = db
-        .prepare("SELECT COUNT(*) AS count FROM users")
-        .get().count;
-
-    const activeUsers = db
-        .prepare("SELECT COUNT(*) AS count FROM users WHERE is_blocked = 0")
-        .get().count;
-
-    const blockedUsers = db
-        .prepare("SELECT COUNT(*) AS count FROM users WHERE is_blocked = 1")
-        .get().count;
-
-    const totalProducts = db
-        .prepare("SELECT COUNT(*) AS count FROM products")
-        .get().count;
-
-    const totalOrders = db
-        .prepare("SELECT COUNT(*) AS count FROM orders")
-        .get().count;
-
-    const newOrders = db
-        .prepare("SELECT COUNT(*) AS count FROM orders WHERE status = 'new'")
-        .get().count;
-
-    const processingOrders = db
-        .prepare("SELECT COUNT(*) AS count FROM orders WHERE status = 'processing'")
-        .get().count;
-
-    const confirmedOrders = db
-        .prepare("SELECT COUNT(*) AS count FROM orders WHERE status = 'confirmed'")
-        .get().count;
-
-    const cancelledOrders = db
-        .prepare("SELECT COUNT(*) AS count FROM orders WHERE status = 'cancelled'")
-        .get().count;
-
-    const complaints = db
-        .prepare("SELECT COUNT(*) AS count FROM complaints")
-        .get().count;
-
-    return ctx.reply(
-        `📊 A-FARID STATISTIKA
+    await ctx.reply(`<b>📊 A-FARID STATISTIKA</b>
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
-👥 Jami foydalanuvchilar: ${totalUsers}
+👥 <b>FOYDALANUVCHILAR</b>
+
+👥 Jami: ${totalUsers}
 🟢 Aktiv: ${activeUsers}
 🚫 Bloklangan: ${blockedUsers}
 
-🛍 Jami mahsulotlar: ${totalProducts}
+━━━━━━━━━━━━━━━━━━━━━━
 
-📦 Jami zakazlar: ${totalOrders}
+🛍 <b>MAHSULOTLAR</b>
 
+🛍 Jami: ${totalProducts}
+🟢 Aktiv: ${activeProducts}
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+📦 <b>ZAKAZLAR</b>
+
+📦 Jami: ${totalOrders}
 🆕 Yangi: ${newOrders}
 🔄 Jarayonda: ${processingOrders}
 ✅ Tasdiqlangan: ${confirmedOrders}
 ❌ Bekor qilingan: ${cancelledOrders}
 
-📝 Shikoyatlar: ${complaints}
+━━━━━━━━━━━━━━━━━━━━━━
 
-━━━━━━━━━━━━━━━━━━━━━━`,
-        adminBackKeyboard()
-    );
+📝 <b>SHIKOYATLAR</b>
+
+📝 Jami: ${totalComplaints}
+🚨 Yangi: ${newComplaints}
+
+━━━━━━━━━━━━━━━━━━━━━━
+
+💾 Ma’lumotlar real SQLite bazadan olinmoqda.`, { parse_mode: "HTML", ...adminKeyboard() });
 });
 
-// ======================================================
-// BROADCAST
-// ======================================================
+// ================================================================
+// 54. BROADCAST
+// ================================================================
 
 bot.hears("📣 Barchaga Xabar Yuborish", async (ctx) => {
-    if (!adminOnly(ctx)) {
-        return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-    }
-
-    setState(ctx, "ADMIN_BROADCAST");
-
-    return ctx.reply(
-        `📣 XABAR MATNINI YUBORING
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-Admin yozgan xabar aktiv foydalanuvchilarga yuboriladi.
-
-Xabarni yozing:`,
-        adminBackKeyboard()
-    );
+    if (!isAdmin(ctx.from.id)) return ctx.reply("❌ Sizda admin huquqi yo‘q.");
+    setSession(ctx.from.id, "ADMIN_BROADCAST", {});
+    await ctx.reply(`<b>📣 XABAR YUBORISH</b>\n\n━━━━━━━━━━━━━━━━━━━━━━\n\nYubormoqchi bo‘lgan xabaringizni yozing.\n\nXabar barcha <b>aktiv</b> foydalanuvchilarga yuboriladi.\n\nBekor qilish uchun:\n❌ Bekor qilish`, { parse_mode: "HTML", ...cancelKeyboard() });
 });
 
-// ======================================================
-// ADMIN TEXT FSM
-// ======================================================
-
-async function processAdminText(ctx, text) {
-    if (!adminOnly(ctx)) {
-        return false;
-    }
-
-    const state = getState(ctx);
-
-    if (!state) {
-        return false;
-    }
-
-    if (state === "ADMIN_BROADCAST") {
-        const users = db.prepare(`
-            SELECT telegram_id
-            FROM users
-            WHERE is_blocked = 0
-        `).all();
-
-        let delivered = 0;
-        let failed = 0;
-
-        for (const user of users) {
-            try {
-                await bot.telegram.sendMessage(
-                    user.telegram_id,
-                    text
-                );
-
-                delivered++;
-            } catch (_) {
-                failed++;
-            }
-        }
-
-        clearState(ctx);
-
-        await ctx.reply(
-            `📊 XABAR NATIJASI
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-✅ Yetkazildi: ${delivered}
-❌ Yetkazilmadi: ${failed}`,
-            adminKeyboard()
-        );
-
-        return true;
-    }
-
-    if (state === "ADMIN_EDIT_PRODUCT_NAME") {
-        const data = getStateData(ctx);
-
-        const productId = Number(data.productId);
-
-        db.prepare(`
-            UPDATE products
-            SET name = ?,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-        `).run(
-            text,
-            productId
-        );
-
-        clearState(ctx);
-
-        await ctx.reply(
-            `✅ Mahsulot nomi yangilandi.
-
-🆔 ID: ${productId}
-👔 Yangi nom: ${text}`,
-            adminKeyboard()
-        );
-
-        return true;
-    }
-
-    if (state.startsWith("ADMIN_PRODUCT_")) {
-        return processAdminProductText(ctx, text);
-    }
-
-    return false;
-}
-
-// ======================================================
-// CENTRAL TEXT HANDLER
-// ======================================================
+// ================================================================
+// 55. CENTRAL TEXT FSM
+// ================================================================
 
 bot.on("text", async (ctx, next) => {
-    ensureUser(ctx);
-
+    const userId = ctx.from.id;
     const text = ctx.message.text;
 
-    // maxsus menu tugmalari
-    if (
-        text === "🔙 Orqaga" ||
-        text === "❌ Bekor qilish" ||
-        text === "🏠 Asosiy Menyu"
-    ) {
-        return next();
-    }
+    if (text === "🔙 Orqaga" || text === "❌ Bekor qilish" || text === "🏠 Asosiy Menyu") return next();
 
-    // Admin state
-    if (adminOnly(ctx)) {
-        const adminState = getState(ctx);
+    const state = getSession(userId);
+    if (!state) return next();
 
-        if (
-            adminState &&
-            (
-                adminState.startsWith("ADMIN_") ||
-                adminState.startsWith("USER_ORDER_") ||
-                adminState.startsWith("USER_COMPLAINT_")
-            )
-        ) {
-            const handledAdmin = await processAdminText(ctx, text);
-
-            if (handledAdmin) {
-                return;
-            }
+    // ADMIN BROADCAST
+    if (state.state === "ADMIN_BROADCAST") {
+        if (!isAdmin(userId)) { clearSession(userId); return ctx.reply("❌ Sizda admin huquqi yo‘q."); }
+        const users = db.prepare(`SELECT telegram_id FROM users WHERE is_blocked = 0`).all();
+        let sent = 0, failed = 0;
+        clearSession(userId);
+        await ctx.reply("📣 Xabar yuborish boshlandi...", adminKeyboard());
+        for (const user of users) {
+            try { await bot.telegram.sendMessage(user.telegram_id, text); sent++; } catch { failed++; }
         }
+        return ctx.reply(`<b>📊 XABAR NATIJASI</b>\n\n━━━━━━━━━━━━━━━━━━━━━━\n\n✅ Yetkazildi: ${sent}\n❌ Yetkazilmadi: ${failed}`, { parse_mode: "HTML", ...adminKeyboard() });
     }
 
-    // Block
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
+    // ADMIN PRODUCT
+    if (state.state.startsWith("ADMIN_PRODUCT_")) {
+        const result = handleAdminProductText(ctx, state, text);
+        if (result) return result;
     }
 
-    // User order
-    const orderHandled = await processUserOrderText(ctx, text);
-
-    if (orderHandled) {
-        return;
+    // USER ORDER
+    if (state.state.startsWith("USER_ORDER_")) {
+        const result = handleUserOrderText(ctx, state, text);
+        if (result) return result;
     }
 
-    // User complaint
-    const complaintHandled = await processComplaintText(ctx, text);
-
-    if (complaintHandled) {
-        return;
+    // USER COMPLAINT
+    if (state.state.startsWith("USER_COMPLAINT_")) {
+        const result = handleComplaintText(ctx, state, text);
+        if (result) return result;
     }
 
     return next();
 });
 
-// ======================================================
-// ADMIN MENU SECURITY FOR HEARS
-// ======================================================
+// ================================================================
+// 56. UNKNOWN TEXT
+// ================================================================
 
-const adminMenuTexts = [
-    "👥 Foydalanuvchilar",
-    "🚫 Bloklanganlar",
-    "📦 Zakazlar",
-    "📝 Shikoyatlar",
-    "➕ Yangi Tovar Qo‘shish",
-    "🛍 Tovarlarni Boshqarish",
-    "📂 Kategoriyalar",
-    "📊 Statistika",
-    "📣 Barchaga Xabar Yuborish"
-];
+bot.on("text", async (ctx) => {
+    const userId = ctx.from.id;
+    if (isAdmin(userId)) return ctx.reply("⚙️ Admin paneldan kerakli bo‘limni tanlang.", adminKeyboard());
 
-// Agar admin tugmalarini oddiy user qo‘lda yuborsa,
-// hech qanday admin funksiyasi ishlamaydi.
-for (const adminText of adminMenuTexts) {
-    bot.hears(adminText, async (ctx) => {
-        if (!adminOnly(ctx)) {
-            return ctx.reply("❌ Sizda admin huquqi yo‘q.");
-        }
-    });
+    const user = getUser(userId);
+    if (!user || !user.phone) return ctx.reply(`<b>📞 Telefon raqamingiz kerak.</b>\n\nBotdan foydalanish uchun telefon raqamingizni yuboring.`, { parse_mode: "HTML", ...phoneKeyboard() });
+
+    return ctx.reply("👇 Iltimos, menyudagi kerakli bo‘limni tanlang.", mainKeyboard());
+});
+
+// ================================================================
+// 57. UNKNOWN CALLBACK
+// ================================================================
+
+bot.on("callback_query", async (ctx, next) => {
+    try { await ctx.answerCbQuery(); } catch {}
+    return next();
+});
+
+// ================================================================
+// 58. ERROR HANDLING
+// ================================================================
+
+bot.catch(async (error, ctx) => {
+    console.error("======================================");
+    console.error("BOT ERROR:", error);
+    console.error("======================================");
+    try { await ctx.reply("❌ Kutilmagan xatolik yuz berdi.\n\nIltimos, qaytadan urinib ko‘ring."); } catch {}
+});
+
+// ================================================================
+// 59. PROCESS
+// ================================================================
+
+process.once("SIGINT", () => { try { db.close(); } catch {} bot.stop("SIGINT"); });
+process.once("SIGTERM", () => { try { db.close(); } catch {} bot.stop("SIGTERM"); });
+
+// ================================================================
+// 60. COMMANDS
+// ================================================================
+
+async function configureCommands() {
+    await bot.telegram.setMyCommands([{ command: "start", description: "Botni ishga tushirish" }], { scope: { type: "default" } });
+    for (const adminId of ADMIN_IDS) {
+        await bot.telegram.setMyCommands([
+            { command: "start", description: "Botni ishga tushirish" },
+            { command: "admin", description: "Admin panel" }
+        ], { scope: { type: "chat", chat_id: adminId } });
+    }
 }
 
-// ======================================================
-// UNKNOWN MESSAGE
-// ======================================================
-
-bot.on("message", async (ctx) => {
-    ensureUser(ctx);
-
-    if (isBlocked(ctx)) {
-        return replyBlocked(ctx);
-    }
-
-    if (ctx.message?.text) {
-        const text = ctx.message.text;
-
-        if (text.startsWith("/")) {
-            return;
-        }
-
-        const state = getState(ctx);
-
-        if (state) {
-            return;
-        }
-
-        return ctx.reply(
-            `⚠️ Iltimos, menyudagi kerakli bo‘limni tanlang.`,
-            isAdmin(ctx.from.id)
-                ? adminKeyboard()
-                : userMainKeyboard()
-        );
-    }
-});
-
-// ======================================================
-// ERROR HANDLER
-// ======================================================
-
-bot.catch((error, ctx) => {
-    console.error(
-        "❌ BOT ERROR:",
-        error
-    );
-
-    try {
-        if (ctx?.chat?.id) {
-            ctx.telegram.sendMessage(
-                ctx.chat.id,
-                "❌ Texnik xatolik yuz berdi. Iltimos, qaytadan urinib ko‘ring."
-            );
-        }
-    } catch (_) {}
-});
-
-// ======================================================
-// LAUNCH
-// ======================================================
+// ================================================================
+// 61. LAUNCH
+// ================================================================
 
 (async () => {
     try {
-        await bot.telegram.getMe();
-
-        console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-        console.log("🔥 A-FARID STYLE TURKEY BOT");
-        console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-        console.log("✅ Bot ishga tushmoqda...");
-        console.log(
-            "👑 Adminlar:",
-            ADMIN_IDS.join(", ")
-        );
-        console.log("🗄 Database: afarid.db");
-        console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-
+        await bot.telegram.deleteWebhook({ drop_pending_updates: true });
+        await configureCommands();
+        console.log("==========================================");
+        console.log("✨ A-FARID STYLE TURKEY");
+        console.log("==========================================");
+        console.log("💾 Database: afarid.db");
+        console.log("👨‍💼 Admin IDs:", ADMIN_IDS.join(", "));
+        console.log("🔐 Admin security: ACTIVE");
+        console.log("🚫 Block system: ACTIVE");
+        console.log("📱 Phone verification: ACTIVE");
+        console.log("📦 Order system: ACTIVE");
+        console.log("🛍 Product system: ACTIVE");
+        console.log("📣 Broadcast: ACTIVE");
+        console.log("📊 Statistics: ACTIVE");
+        console.log("==========================================");
+        console.log("🚀 Bot ishga tushmoqda...");
         await bot.launch();
-
-        console.log("✅ BOT ISHLADI!");
+        console.log("✅ BOT ISHLAYAPTI!");
+        console.log("==========================================");
     } catch (error) {
-        console.error(
-            "❌ BOTNI ISHGA TUSHIRISHDA XATOLIK:",
-            error
-        );
-
+        console.error("❌ BOTNI ISHGA TUSHIRISHDA XATOLIK:");
+        console.error(error);
+        try { db.close(); } catch {}
         process.exit(1);
     }
 })();
-
-process.once("SIGINT", () => {
-    console.log("🛑 Bot to‘xtatildi.");
-    db.close();
-    bot.stop("SIGINT");
-});
-
-process.once("SIGTERM", () => {
-    console.log("🛑 Bot to‘xtatildi.");
-    db.close();
-    bot.stop("SIGTERM");
-});
